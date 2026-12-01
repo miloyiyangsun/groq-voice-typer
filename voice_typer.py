@@ -125,12 +125,20 @@ _y = root.winfo_screenheight() - 150
 overlay.geometry(f"{W}x{H}+{_x}+{_y}")
 canvas = tk.Canvas(overlay, width=W, height=H, bg="#202020", highlightthickness=0)
 canvas.pack()
-canvas.create_text(W // 2, 13, text="● 录音中…", fill="#ff5c5c",
-                   font=("Microsoft YaHei", 10))
+status_label = canvas.create_text(W // 2, 13, text="● 录音中…", fill="#ff5c5c",
+                                  font=("Microsoft YaHei", 10))
 bars = []
 for i in range(13):
     x = 18 + i * 17
     bars.append(canvas.create_rectangle(x, 44, x + 8, 46, fill="#4ade80", outline=""))
+
+
+def set_overlay(text, text_color, bar_color):
+    """切换提示小窗的状态。只在主 Tk 线程里调用。"""
+    canvas.itemconfig(status_label, text=text, fill=text_color)
+    for bar in bars:
+        canvas.itemconfig(bar, fill=bar_color)
+    overlay.deiconify()
 
 # 关键：让提示窗口不抢走输入框的键盘焦点
 try:
@@ -157,11 +165,16 @@ def audio_cb(indata, frames, time_info, status):
 
 
 def animate():
-    """小窗口里的假波形：幅度跟随真实音量。"""
+    """小窗口里的波形：录音时跟音量，处理中时慢速呼吸，不出现空档。"""
     if recording:
         for i, bar in enumerate(bars):
             v = min(26.0, level / 1200.0 * 26.0)
             h = 4.0 + v * (0.35 + 0.65 * abs(math.sin(time.time() * 8 + i * 0.8)))
+            x = 18 + i * 17
+            canvas.coords(bar, x, 46 - h / 2, x + 8, 46 + h / 2)
+    elif busy:
+        for i, bar in enumerate(bars):
+            h = 6.0 + 12.0 * abs(math.sin(time.time() * 4 + i * 0.55))
             x = 18 + i * 17
             canvas.coords(bar, x, 46 - h / 2, x + 8, 46 + h / 2)
     overlay.after(60, animate)
@@ -235,9 +248,10 @@ def save_wav():
 
 
 def transcribe_and_paste():
-    """后台线程：上传 -> 识别 -> 粘贴。"""
+    """后台线程：上传 -> 识别 -> 粘贴。完成后通知主线程收起提示窗。"""
     global busy
     path = save_wav()
+    ok = False          # False=失败，None=没识别到文字，True=成功
     try:
         with open(path, "rb") as f:
             resp = client.audio.transcriptions.create(
@@ -247,7 +261,9 @@ def transcribe_and_paste():
                 temperature=0,
             )
         text = (resp.text or "").strip()
-        if text:
+        if not text:
+            ok = None
+        else:
             text = add_punctuation(text)
             insert_transcript(text)   # 先存历史，粘贴失败也不丢
             old = pyperclip.paste()
@@ -257,6 +273,7 @@ def transcribe_and_paste():
             if old:
                 pyperclip.copy(old)
             print("已输入:", text)
+            ok = True
     except Exception as e:
         print("识别失败:", e)
     finally:
@@ -265,6 +282,7 @@ def transcribe_and_paste():
             os.remove(path)
         except OSError:
             pass
+        events.put("empty" if ok is None else ("done" if ok else "error"))
 
 
 def toggle():
@@ -278,7 +296,7 @@ def toggle():
         recording = True
         stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16", callback=audio_cb)
         stream.start()
-        overlay.deiconify()
+        set_overlay("● 录音中…", "#ff5c5c", "#4ade80")
         print("开始录音…")
     else:
         recording = False
@@ -286,20 +304,30 @@ def toggle():
             stream.stop()
             stream.close()
             stream = None
-        overlay.withdraw()
+        # 录音一停就切成处理中，小窗一直留着直到文字真正粘进去
+        set_overlay("● 处理中…", "#fbbf24", "#fbbf24")
         print("录音结束，正在识别…")
         if not chunks:
+            events.put("empty")
             return
         busy = True
         threading.Thread(target=transcribe_and_paste, daemon=True).start()
 
 
 def poll_events():
-    """热键在子线程里触发，统一回到主 Tk 线程执行，避免线程不安全。"""
+    """热键和后台线程的事件统一回到主 Tk 线程执行，避免线程不安全。"""
     while not events.empty():
         ev = events.get()
         if ev == "history":
             open_history()
+        elif ev == "done":
+            overlay.withdraw()
+        elif ev == "error":
+            canvas.itemconfig(status_label, text="● 识别失败", fill="#ff5c5c")
+            root.after(1500, overlay.withdraw)
+        elif ev == "empty":
+            canvas.itemconfig(status_label, text="● 没听清", fill="#fbbf24")
+            root.after(1500, overlay.withdraw)
         else:
             toggle()
     root.after(40, poll_events)
