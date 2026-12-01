@@ -70,6 +70,8 @@ Windows 上也可以用 `pythonw.exe voice_typer.py` 静默启动，没有控制
 - 窗口里可以输入关键词搜索、点一条看全文、**复制这条**、**删除这条**。
 - 数据库文件不在代码旁边，Windows 在 `%APPDATA%\voice_typer\history.db`，方便打包后仍然能写。
 
+![历史记录窗口](assets/history-window.png)
+
 ## 隐私和费用
 
 - 录音会上传到 Groq 的 API 做识别，不会在本地离线转写。
