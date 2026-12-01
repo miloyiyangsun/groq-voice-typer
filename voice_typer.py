@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Ctrl+Space 开始/结束录音 -> Groq Whisper -> 文字直接粘贴到当前输入框。
 
+每次识别的文字会存进本地 SQLite，保留 15 天，可点托盘图标查看/复制。
+
 运行前:  pip install -r voice_typer_requirements.txt
         设置环境变量 GROQ_API_KEY（你的 Groq key）
 运行:    python voice_typer.py
@@ -13,6 +15,8 @@ import tempfile
 import threading
 import queue
 import sys
+import sqlite3
+import datetime
 import traceback
 
 # pythonw 启动时没有控制台，出错写进日志文件方便排查
@@ -27,6 +31,7 @@ import sounddevice as sd
 import pyautogui
 import pyperclip
 import tkinter as tk
+import customtkinter as ctk
 from groq import Groq
 from pynput import keyboard
 
@@ -38,6 +43,8 @@ if not API_KEY:
 MODEL = "whisper-large-v3"
 PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
 HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
+HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
+HISTORY_DAYS = 15           # 历史保留天数
 # --------------------------------------
 
 # 只允许一个实例，重复双击不会开两个热键监听
@@ -49,6 +56,54 @@ if ctypes.windll.kernel32.GetLastError() == 183:
 client = Groq(api_key=API_KEY)
 sr = int(sd.query_devices(kind="input")["default_samplerate"])
 
+
+# ---------------- 本地历史（SQLite，保留 15 天） ----------------
+def history_path():
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "voice_typer", "history.db")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/voice_typer/history.db")
+    return os.path.expanduser("~/.voice_typer/history.db")
+
+
+def init_db():
+    path = history_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE IF NOT EXISTS transcripts ("
+                 "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                 "created_at TEXT NOT NULL, text TEXT NOT NULL)")
+    cutoff = (datetime.datetime.now() - datetime.timedelta(days=HISTORY_DAYS)).isoformat()
+    conn.execute("DELETE FROM transcripts WHERE created_at < ?", (cutoff,))
+    conn.commit()
+    conn.close()
+
+
+def insert_transcript(text):
+    try:
+        conn = sqlite3.connect(history_path(), timeout=5)
+        conn.execute("INSERT INTO transcripts (created_at, text) VALUES (?, ?)",
+                     (datetime.datetime.now().isoformat(timespec="seconds"), text))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print("历史写入失败:", e)
+
+
+def fetch_transcripts(query=""):
+    conn = sqlite3.connect(history_path())
+    if query:
+        rows = conn.execute(
+            "SELECT id, created_at, text FROM transcripts WHERE text LIKE ? ORDER BY id DESC",
+            (f"%{query}%",)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, created_at, text FROM transcripts ORDER BY id DESC").fetchall()
+    conn.close()
+    return rows
+# ----------------------------------------------------------------
+
 recording = False
 busy = False
 chunks = []
@@ -57,7 +112,9 @@ stream = None
 events = queue.Queue()
 
 # 录音时屏幕底部中间的小提示框（不抢焦点、不进任务栏）
-root = tk.Tk()
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
+root = ctk.CTk()          # CTk 是 tk.Tk 的子类，原来的 Tk 代码照常能用
 root.withdraw()
 
 overlay = tk.Toplevel(root)
@@ -169,6 +226,7 @@ def transcribe_and_paste():
         text = (resp.text or "").strip()
         if text:
             text = add_punctuation(text)
+            insert_transcript(text)   # 先存历史，粘贴失败也不丢
             old = pyperclip.paste()
             pyperclip.copy(text)
             pyautogui.hotkey("ctrl", "v")
@@ -216,14 +274,154 @@ def toggle():
 def poll_events():
     """热键在子线程里触发，统一回到主 Tk 线程执行，避免线程不安全。"""
     while not events.empty():
-        events.get()
-        toggle()
+        ev = events.get()
+        if ev == "history":
+            open_history()
+        else:
+            toggle()
     root.after(40, poll_events)
 
 
-listener = keyboard.GlobalHotKeys({HOTKEY: lambda: events.put(1)})
+# ---------------- 历史查看窗口 ----------------
+class HistoryWindow:
+    def __init__(self):
+        self.win = ctk.CTkToplevel(root)
+        self.win.title("语音历史（最近 15 天）")
+        self.win.geometry("840x580")
+        self.selected = None
+
+        top = ctk.CTkFrame(self.win)
+        top.pack(fill="x", padx=12, pady=(12, 6))
+        self.search = ctk.CTkEntry(top, placeholder_text="搜索历史文字…")
+        self.search.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=4)
+        self.search.bind("<KeyRelease>", lambda e: self.refresh())
+        ctk.CTkButton(top, text="刷新", width=60, command=self.refresh).pack(side="left")
+        ctk.CTkButton(top, text="关闭", width=60, fg_color="gray40",
+                      command=self.close).pack(side="left", padx=(8, 0))
+
+        self.list_frame = ctk.CTkScrollableFrame(self.win, label_text="记录（最新在上）")
+        self.list_frame.pack(fill="both", expand=True, padx=12, pady=6)
+
+        self.detail = ctk.CTkTextbox(self.win, height=120, font=("Microsoft YaHei", 13))
+        self.detail.pack(fill="x", padx=12, pady=(0, 6))
+        self.detail.configure(state="disabled")
+
+        bar = ctk.CTkFrame(self.win)
+        bar.pack(fill="x", padx=12, pady=(0, 12))
+        self.count_label = ctk.CTkLabel(bar, text="")
+        self.count_label.pack(side="left")
+        ctk.CTkButton(bar, text="复制这条", command=self.copy_selected).pack(side="right", padx=4)
+        ctk.CTkButton(bar, text="删除这条", fg_color="#b91c1c", hover_color="#7f1d1d",
+                      command=self.delete_selected).pack(side="right", padx=4)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh()
+
+    def close(self):
+        self.win.withdraw()
+
+    def show(self):
+        self.win.deiconify()
+        self.win.lift()
+        self.win.focus_force()
+        self.refresh()
+
+    def refresh(self):
+        for w in self.list_frame.winfo_children():
+            w.destroy()
+        q = self.search.get().strip()
+        rows = fetch_transcripts(q)
+        for rec_id, created, text in rows:
+            preview = text.replace("\n", " ")[:60]
+            label = f"{created[5:19].replace('T', ' ')}   {preview}"
+            btn = ctk.CTkButton(
+                self.list_frame, text=label, anchor="w", height=32,
+                fg_color="transparent", hover_color=("gray85", "gray25"),
+                command=lambda i=rec_id, t=text: self.select(i, t))
+            btn.pack(fill="x", padx=4, pady=2)
+        self.count_label.configure(text=f"共 {len(rows)} 条")
+
+    def select(self, rec_id, text):
+        self.selected = (rec_id, text)
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.insert("1.0", text)
+        self.detail.configure(state="disabled")
+
+    def copy_selected(self):
+        if not self.selected:
+            return
+        pyperclip.copy(self.selected[1])
+
+    def delete_selected(self):
+        if not self.selected:
+            return
+        conn = sqlite3.connect(history_path())
+        conn.execute("DELETE FROM transcripts WHERE id=?", (self.selected[0],))
+        conn.commit()
+        conn.close()
+        self.selected = None
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.configure(state="disabled")
+        self.refresh()
+
+
+_history_window = None
+
+
+def open_history():
+    """托盘回调可能在子线程里，转回主 Tk 线程创建/显示窗口。"""
+    root.after(0, _open_history_main)
+
+
+def _open_history_main():
+    global _history_window
+    if _history_window is None:
+        _history_window = HistoryWindow()
+    else:
+        _history_window.show()
+
+
+def make_tray_image():
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (32, 34, 38, 255))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((14, 8, 50, 38), radius=12, fill=(74, 222, 128, 255))
+    d.line((32, 38, 32, 50), fill=(74, 222, 128, 255), width=5)
+    d.line((22, 50, 42, 50), fill=(74, 222, 128, 255), width=5)
+    return img
+
+
+def setup_tray():
+    """系统托盘：查看历史 / 退出。"""
+    try:
+        from pystray import Icon, Menu, MenuItem
+    except Exception as e:
+        print("托盘图标不可用:", e)
+        return None
+
+    def on_history(icon_ref, item):
+        open_history()
+
+    def on_quit(icon_ref, item):
+        icon_ref.stop()
+        root.after(0, root.quit)
+
+    icon = Icon("voice_typer", make_tray_image(), "语音输入",
+                menu=Menu(MenuItem("查看历史", on_history),
+                          MenuItem("退出", on_quit)))
+    threading.Thread(target=icon.run, daemon=True).start()
+    return icon
+
+
+listener = keyboard.GlobalHotKeys({
+    HOTKEY: lambda: events.put(1),
+    HISTORY_HOTKEY: lambda: events.put("history"),
+})
 threading.Thread(target=listener.run, daemon=True).start()
 
+init_db()
+setup_tray()
 animate()
 poll_events()
 root.mainloop()
