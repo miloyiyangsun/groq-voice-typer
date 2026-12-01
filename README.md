@@ -1,0 +1,84 @@
+# groq-voice-typer
+
+**最简洁、最 simple 的 Groq 语音 API 包装方式，最原生的体验。**
+
+一个 Python 文件，没有框架，没有复杂封装。按住热键说话，松开就把 Groq Whisper 识别出来的文字直接打到你正在用的输入框里。录音时屏幕底部会有一个小小的小窗，绿条跟着声音跳动。
+
+按一次 **Ctrl + Space** 开始录音，再按一次结束，文字自动粘贴到当前光标所在位置。就这样，没别的步骤。
+
+## 它做了什么
+
+1. 用 `sounddevice` 从麦克风采音
+2. 用 Groq 官方 SDK `groq` 把音频发给 `whisper-large-v3` 转写
+3. 如果识别结果结尾没有标点，再用 Groq 上的 `qwen/qwen3.8-27b` 补一次标点
+4. 用剪贴板 + `Ctrl+V` 把文字送进当前输入框，然后还原你原来的剪贴板
+
+第 3 步有硬校验：把补过标点的文本和 Whisper 原文都去掉标点和空白后逐字比对，只要有一个字不一样就丢弃模型结果、保留原文。所以它**只会加标点，不会改字、不会翻译、不会删你的内容**。
+
+## 安装
+
+需要 Python 3.10+。
+
+```bash
+pip install -r voice_typer_requirements.txt
+```
+
+设置你自己的 Groq API key（本仓库不包含任何 key）：
+
+```powershell
+# Windows PowerShell（临时）
+$env:GROQ_API_KEY = "gsk_你的key"
+```
+
+```bash
+# macOS / Linux
+export GROQ_API_KEY="gsk_你的key"
+```
+
+Windows 想永久生效可以用：
+
+```powershell
+setx GROQ_API_KEY "gsk_你的key"
+```
+
+也可以复制 `.env.example` 成 `.env` 自己填，然后在启动脚本里加载它。
+
+## 运行
+
+```bash
+python voice_typer.py
+```
+
+Windows 上也可以用 `pythonw.exe voice_typer.py` 静默启动，没有控制台窗口。
+
+## 用法
+
+1. 把光标点进任意输入框（浏览器、微信、Word 都可以）
+2. 按 **Ctrl + Space**，底部出现「● 录音中…」小窗
+3. 说话
+4. 再按一次 **Ctrl + Space**，文字自动出现在输入框里
+
+热键在脚本顶部的 `HOTKEY` 常量里，和你的输入法冲突的话自己换一个，比如 `<ctrl>+<alt>+s`。
+
+## 隐私和费用
+
+- 录音会上传到 Groq 的 API 做识别，不会在本地离线转写。
+- `GROQ_API_KEY` 只从环境变量读取，代码里没有硬编码，仓库里也没有你的 key。
+- 补标点会额外调用一次 Groq 的 chat 模型；已经有标点的文本不会再调用。
+- 识别失败会在控制台打印原因；用 `pythonw` 启动时错误写到同目录的 `voice_typer_error.log`。
+
+## 平台说明
+
+开箱即用是针对 **Windows** 的：提示框用了 Windows 专有调用做「不抢焦点」，开机自启用 Startup 文件夹里的快捷方式。
+
+**macOS 没有开箱即用，需要你自己改几处**：
+
+- 删除或包住单实例锁那几行 `ctypes.windll.kernel32...`，Mac 没有 `windll`
+- `Ctrl+Space` 在 macOS 是切换输入法，会被系统截走，换一个热键
+- 粘贴键从 `"ctrl", "v"` 改成 `"command", "v"`
+- 给 Python / `.app` 打开「输入监控」「辅助功能」「麦克风」权限，改完要重启程序
+- 字体 `"Microsoft YaHei"` Mac 上没有，可以换成系统字体
+- 如果打成 `.app`，Info.plist 里要加 `NSMicrophoneUsageDescription`，否则麦克风会被静默拒绝
+- Homebrew 的 Python 默认不带 Tkinter，建议用 python.org 的安装包或 `brew install python-tk`
+
+这些改动留给使用者自己处理，本仓库保持最简单、最原生的单文件形态。

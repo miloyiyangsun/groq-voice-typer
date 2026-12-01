@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.env
+voice_typer_error.log
+*.wav
+build/
+dist/
+*.spec

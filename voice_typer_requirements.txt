@@ -1,0 +1,6 @@
+pynput
+sounddevice
+numpy
+groq
+pyautogui
+pyperclip
