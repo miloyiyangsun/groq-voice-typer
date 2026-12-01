@@ -4,7 +4,6 @@
 每次识别的文字会存进本地 SQLite，保留 15 天，可点托盘图标查看/复制。
 
 运行前:  pip install -r voice_typer_requirements.txt
-        设置环境变量 GROQ_API_KEY（你的 Groq key）
 运行:    python voice_typer.py
 """
 import os
@@ -17,6 +16,7 @@ import queue
 import sys
 import sqlite3
 import datetime
+import difflib
 import traceback
 
 # pythonw 启动时没有控制台，出错写进日志文件方便排查
@@ -36,10 +36,9 @@ from groq import Groq
 from pynput import keyboard
 
 # ---------------- 配置 ----------------
-# 从环境变量读取，不要把 key 写进代码或提交到仓库
 API_KEY = os.environ.get("GROQ_API_KEY")
 if not API_KEY:
-    raise SystemExit("请先设置环境变量 GROQ_API_KEY（你的 Groq API key）")
+    raise SystemExit("请先设置环境变量 GROQ_API_KEY（见 README）")
 MODEL = "whisper-large-v3"
 PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
 HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
@@ -168,17 +167,44 @@ def animate():
     overlay.after(60, animate)
 
 
-# 硬校验用的“无关字符”：标点、空白、可能的包裹引号。只有这些允许被改动。
-_IGNORABLE = "，。！？；：、,.!?;:…—－-~～\"'“”‘’「」『』（）()【】[]《》<> \t\r\n*`"
+# 允许插入的标点。原文字一个不动，只收模型新加的这些符号。
+_PUNCT_CHARS = set("，。！？；：、,.!?;:…—～（）()【】《》「」『』“”‘’")
 
-def _bare(s):
-    """只留下真正的字词，用于比对模型有没有偷改内容。"""
-    return "".join(ch for ch in s if ch not in _IGNORABLE)
+
+def _punctuation_only(original, model_out):
+    """对齐原文和模型输出：原文照搬，只取模型插入/替换里新增的标点，重复标点压成一个。"""
+    if not model_out:
+        return original
+    matcher = difflib.SequenceMatcher(None, original, model_out, autojunk=False)
+    out = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        # 原文字符全部保留，模型改掉的字词一律丢掉
+        if tag in ("equal", "replace", "delete"):
+            out.append(original[i1:i2])
+        # 模型新增的标点（包括把错别字连同标点一起替换的情况）收进来
+        if tag in ("replace", "insert"):
+            for ch in model_out[j1:j2]:
+                if ch in _PUNCT_CHARS:
+                    out.append(ch)
+    result = []
+    for ch in "".join(out):
+        if ch in _PUNCT_CHARS and result and result[-1] in _PUNCT_CHARS:
+            continue
+        result.append(ch)
+    return "".join(result)
+
+
+def _needs_punctuation(text):
+    """长句子里标点太少才补；短句不浪费一次 API。"""
+    if len(text) < 12:
+        return False
+    marks = sum(1 for ch in text if ch in _PUNCT_CHARS)
+    return marks < max(1, len(text) // 40)
 
 
 def add_punctuation(text):
-    """只在结尾没标点时补一次；字词有一个对不上就丢弃模型结果，保留原文。"""
-    if text and text[-1] in "，。！？；：,.!?;:":
+    """只补标点。字词完全保持 Whisper 原文，模型顺手改的错别字也丢掉。"""
+    if not _needs_punctuation(text):
         return text
     try:
         resp = client.chat.completions.create(
@@ -189,13 +215,10 @@ def add_punctuation(text):
                 {"role": "user", "content": text},
             ],
             temperature=0,
-            max_tokens=512,
+            max_tokens=2048,
         )
         out = (resp.choices[0].message.content or "").strip().strip('"“”‘’「」『』`*\'')
-        if out and _bare(out) == _bare(text):
-            return out
-        print("补标点结果与原文不符，已保留 Whisper 原文，未改动任何字词")
-        return text
+        return _punctuation_only(text, out)
     except Exception as e:
         print("补标点失败，已保留原文:", e)
         return text
