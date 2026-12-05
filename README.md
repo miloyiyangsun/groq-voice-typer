@@ -11,7 +11,7 @@
 ## 它做了什么
 
 1. 用 `sounddevice` 从麦克风采音
-2. 用 Groq 官方 SDK `groq` 把音频发给 `whisper-large-v3` 转写
+2. 用 Groq 官方 SDK `groq` 把音频发给 `whisper-large-v3-turbo` 转写（比 v3 快很多）
 3. 如果识别结果结尾没有标点，再用 Groq 上的 `qwen/qwen3.8-27b` 补一次标点
 4. 先写进本地 SQLite 历史，再用剪贴板 + `Ctrl+V` 把文字送进当前输入框，然后还原你原来的剪贴板
 5. 托盘图标提供「查看历史 / 退出」，历史窗口能搜索、复制、删除单条记录
@@ -62,7 +62,9 @@ Windows 上也可以用 `pythonw.exe voice_typer.py` 静默启动，没有控制
 4. 再按一次 **Ctrl + Space**，先响一声提示音，然后小窗立刻变成黄色「● 处理中…」，绿条改成慢速呼吸
 5. 文字真正粘贴进输入框后小窗才消失，同时响两声结束音，中间没有不知道在干嘛的空档。识别失败会短暂显示「● 识别失败」，没听清会显示「● 没听清」
 
-热键在脚本顶部的 `HOTKEY` 常量里，和你的输入法冲突的话自己换一个，比如 `<ctrl>+<alt>+s`。提示音是代码合成的木琴/钟琴质感短音（非整数泛音 + 柔和击打瞬态 + 平滑包络），不是机械的纯电子哔声；完成音是经典短信式的 G5→C5 两声。三个时机分别在 `START_SOUND`（开始录音前）、`STOP_SOUND`（再按热键结束录音时）、`DONE_SOUND`（文字粘贴完），格式是 `(频率Hz, 时长ms, 延迟ms)`，想换调子或干脆关掉就改那几行。提示音直接用 `sounddevice` 写到输出设备，不走 Windows 系统提示音通道，所以不会随录音设备开关被系统静音；打不开输出设备时会退回系统提示音。每次提示音是否真的触发会记在 `%APPDATA%\voice_typer\sound.log`，排查用。
+热键在脚本顶部的 `HOTKEY` 常量里，和你的输入法冲突的话自己换一个，比如 `<ctrl>+<alt>+s`。提示音用的是开源音效包 [akx/Notifications](https://github.com/akx/Notifications) 里的三个短音（CC0）：`Sharp.wav` 0.15s（开始）、`Taptap.wav` 0.24s（结束录音）、`Beeper.wav` 0.30s（完成），文件都在 `sounds/` 目录下，`SOUND_FILES` 常量里可以换。提示音直接用 `sounddevice` 写到输出设备，不走 Windows 系统提示音通道，所以不会随录音设备开关被系统静音；打不开输出设备时会退回系统提示音。
+
+`%APPDATA%\voice_typer\sound.log` 会记下每次提示音是否真的响，以及 `api start / api done / punct done / paste done` 各阶段耗时，方便看到底是 API 慢还是本机慢。
 
 ### 历史记录
 
@@ -79,13 +81,13 @@ Windows 上也可以用 `pythonw.exe voice_typer.py` 静默启动，没有控制
 - `GROQ_API_KEY` 只从环境变量读取，代码里没有硬编码，仓库里也没有你的 key。
 - 补标点会额外调用一次 Groq 的 chat 模型；已经有标点的文本不会再调用。
 - 识别文字只存本地 SQLite，不上传；路径见上面的「历史记录」。
-- 识别失败会在控制台打印原因；用 `pythonw` 启动时错误写到同目录的 `voice_typer_error.log`。
+- 识别失败会在控制台打印原因；用 `pythonw` / exe 启动时错误写到 `%APPDATA%\voice_typer\voice_typer_error.log`。
 
 ## 打包成 exe
 
 ```bash
 pip install pyinstaller
-pyinstaller --noconfirm --windowed --onefile --name 语音输入 voice_typer.py
+pyinstaller --noconfirm --windowed --onefile --name 语音输入 --add-data "sounds;sounds" voice_typer.py
 ```
 
 生成的可执行文件在 `dist/语音输入.exe`。它运行时仍然从环境变量读 key，所以分发给别人时不要把你的 key 打进去。

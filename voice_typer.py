@@ -47,20 +47,28 @@ from pynput import keyboard
 API_KEY = os.environ.get("GROQ_API_KEY")
 if not API_KEY:
     raise SystemExit("请先设置环境变量 GROQ_API_KEY（见 README）")
-MODEL = "whisper-large-v3"
+MODEL = "whisper-large-v3-turbo"   # 比 whisper-large-v3 快很多，中文识别够用
 PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
 HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
-# 经典短信式提示音，每个音符是 (频率Hz, 时长ms, 起始延迟ms)
-START_SOUND = [(783.99, 190, 0)]                  # G5，按下热键、开始录音前
-STOP_SOUND = [(659.25, 180, 0)]                   # E5，再按热键、结束录音时
-DONE_SOUND = [(783.99, 170, 0), (523.25, 240, 90)]  # G5→C5，处理完、文字已粘贴
-CHIME_SR = 22050
+# 提示音：akx/Notifications 的开源短音效（CC0），随脚一起打包
+# Sharp 0.15s / Taptap 0.24s / Beeper 0.30s，短而不刺耳
+SOUND_FILES = {
+    "start": "sounds/Sharp.wav",
+    "stop": "sounds/Taptap.wav",
+    "done": "sounds/Beeper.wav",
+}
 try:
     OUT_DEVICE = sd.query_devices(kind="output")["index"]
 except Exception:
     OUT_DEVICE = None
+
+def resource_path(rel):
+    """打包成 exe 后资源在 _MEIPASS，源码运行时就在脚本旁边。"""
+    if getattr(sys, "frozen", False):
+        return os.path.join(sys._MEIPASS, rel.replace("/", os.sep))
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), rel.replace("/", os.sep))
 # --------------------------------------
 
 # 只允许一个实例，重复双击不会开两个热键监听
@@ -125,6 +133,7 @@ busy = False
 chunks = []
 level = 0.0
 stream = None
+stop_time = None
 events = queue.Queue()
 
 # 录音时屏幕底部中间的小提示框（不抢焦点、不进任务栏）
@@ -158,57 +167,30 @@ def set_overlay(text, text_color, bar_color):
     overlay.deiconify()
 
 
-def _make_chime(notes):
-    """生成木琴/钟琴质感的短提示音：非整数泛音 + 柔和击打瞬态 + 平滑包络。"""
-    sr = CHIME_SR
-    frames = bytearray()
-    # 非整数泛音比，避免纯正弦那种电子哔声；高次泛音衰减更快
-    partials = ((1.0, 1.00, 1.00), (2.01, 0.32, 0.55),
-                (3.83, 0.14, 0.38), (5.42, 0.06, 0.25))
-    noise = 0.0
-    for freq, ms, delay_ms in notes:
-        lead = int(sr * delay_ms / 1000)
-        if lead:
-            frames.extend(b"\x00\x00" * lead)
-        n = int(sr * ms / 1000)
-        dur = ms / 1000.0
-        for i in range(n):
-            t = i / sr
-            # 5ms 起音、8ms 尾音淡出，去掉爆音
-            attack = min(1.0, i / (sr * 0.005))
-            release = min(1.0, (n - i) / (sr * 0.008))
-            env = attack * release
-            s = 0.0
-            for ratio, amp, decay in partials:
-                s += amp * math.exp(-3.2 * decay * t / dur) * math.sin(
-                    2 * math.pi * freq * ratio * t)
-            # 12ms 内一点点柔和的击打噪声，让音头像被敲响
-            if t < 0.012:
-                noise = noise * 0.6 + (random.random() * 2 - 1) * 0.4
-                s += noise * 0.10 * math.exp(-t / 0.004)
-            v = int(max(-1.0, min(1.0, s * env * 0.6)) * 32767)
-            frames.extend(struct.pack("<h", v))
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(sr)
-        w.writeframes(bytes(frames))
-    return buf.getvalue()
+def log_event(msg):
+    """把各阶段耗时写进 sound.log，方便看到底慢在哪。"""
+    with open(_SOUND_LOG, "a", encoding="utf-8") as f:
+        f.write("%s %s\n" % (datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3], msg))
 
 
-def play_sound(notes, name="cue"):
-    """用 sounddevice 直接写输出设备，绕开 Windows 系统提示音的路由切换。"""
-    path = os.path.join(_LOG_DIR, "cue.wav")
-    pcm = _make_chime(notes)
-    with open(path, "wb") as f:
-        f.write(pcm)
-    # 必须跳过 WAV 头，否则那 44 个字节会被当成声音放出来，听起来很机械
-    with wave.open(io.BytesIO(pcm), "rb") as w:
-        raw = w.readframes(w.getnframes())
-    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+def play_sound(name):
+    """播放 akx/Notifications 的开源短音效，直接写输出设备。"""
+    path = resource_path(SOUND_FILES[name])
     try:
-        with sd.OutputStream(samplerate=CHIME_SR, channels=1,
+        with wave.open(path, "rb") as w:
+            rate = w.getframerate()
+            channels = w.getnchannels()
+            width = w.getsampwidth()
+            raw = w.readframes(w.getnframes())
+        if width == 2:
+            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif width == 4:
+            samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            samples = np.frombuffer(raw, dtype=np.uint8).astype(np.float32) / 128.0 - 1.0
+        if channels > 1:
+            samples = samples.reshape(-1, channels).mean(axis=1)
+        with sd.OutputStream(samplerate=rate, channels=1,
                              dtype="float32", device=OUT_DEVICE) as ostream:
             ostream.write(samples)
         result = "ok(sd)"
@@ -222,8 +204,7 @@ def play_sound(notes, name="cue"):
             result = "FAIL %r / %r" % (e, e2)
             with open(_LOG, "a", encoding="utf-8") as f:
                 f.write("提示音播放失败(%s): %r / %r\n" % (name, e, e2))
-    with open(_SOUND_LOG, "a", encoding="utf-8") as f:
-        f.write("%s %s %s\n" % (datetime.datetime.now().strftime("%H:%M:%S"), name, result))
+    log_event("%s %s" % (name, result))
 
 # 关键：让提示窗口不抢走输入框的键盘焦点
 try:
@@ -337,6 +318,8 @@ def transcribe_and_paste():
     global busy
     path = save_wav()
     ok = False          # False=失败，None=没识别到文字，True=成功
+    t0 = time.time()
+    log_event("api start model=%s" % MODEL)
     try:
         with open(path, "rb") as f:
             resp = client.audio.transcriptions.create(
@@ -346,10 +329,15 @@ def transcribe_and_paste():
                 temperature=0,
             )
         text = (resp.text or "").strip()
+        t1 = time.time()
+        log_event("api done %.2fs textlen=%d" % (t1 - t0, len(text)))
         if not text:
             ok = None
+            log_event("empty")
         else:
             text = add_punctuation(text)
+            t2 = time.time()
+            log_event("punct done %.2fs" % (t2 - t1))
             insert_transcript(text)   # 先存历史，粘贴失败也不丢
             old = pyperclip.paste()
             pyperclip.copy(text)
@@ -359,8 +347,11 @@ def transcribe_and_paste():
                 pyperclip.copy(old)
             print("已输入:", text)
             ok = True
+            log_event("paste done %.2fs total %.2fs" %
+                      (time.time() - t2, time.time() - (stop_time or t0)))
     except Exception as e:
         print("识别失败:", e)
+        log_event("error %.2fs %r" % (time.time() - t0, e))
     finally:
         busy = False
         try:
@@ -372,7 +363,7 @@ def transcribe_and_paste():
 
 def toggle():
     """按一次开始录，再按一次结束并识别。"""
-    global recording, stream, busy
+    global recording, stream, busy, stop_time
     if busy:
         return
     if not recording:
@@ -381,18 +372,19 @@ def toggle():
         recording = True
         # 先响提示音，再开麦克风，免得录音设备把喇叭占住听不到声音
         set_overlay("● 录音中…", "#ff5c5c", "#4ade80")
-        play_sound(START_SOUND, "start")
+        play_sound("start")
         stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16", callback=audio_cb)
         stream.start()
         print("开始录音…")
     else:
         recording = False
+        stop_time = time.time()
         if stream is not None:
             stream.stop()
             stream.close()
             stream = None
         # 先响一声，再把画面切成处理中；小窗一直留着直到文字真正粘进去
-        play_sound(STOP_SOUND, "stop")
+        play_sound("stop")
         set_overlay("● 处理中…", "#fbbf24", "#fbbf24")
         print("录音结束，正在识别…")
         if not chunks:
@@ -410,7 +402,7 @@ def poll_events():
             open_history()
         elif ev == "done":
             overlay.withdraw()
-            play_sound(DONE_SOUND, "done")
+            play_sound("done")
         elif ev == "error":
             canvas.itemconfig(status_label, text="● 识别失败", fill="#ff5c5c")
             root.after(1500, overlay.withdraw)
