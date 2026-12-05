@@ -7,9 +7,7 @@
 运行:    python voice_typer.py
 """
 import os
-import io
 import math
-import struct
 import time
 import wave
 import tempfile
@@ -19,16 +17,10 @@ import sys
 import sqlite3
 import datetime
 import difflib
-import random
 import traceback
 
-# pythonw / exe 启动时没有控制台，出错写进固定位置的日志，方便排查
-_LOG_DIR = os.path.join(
-    os.getenv("APPDATA") or os.path.expanduser("~"), "voice_typer"
-)
-os.makedirs(_LOG_DIR, exist_ok=True)
-_LOG = os.path.join(_LOG_DIR, "voice_typer_error.log")
-_SOUND_LOG = os.path.join(_LOG_DIR, "sound.log")
+# pythonw 启动时没有控制台，出错写进日志文件方便排查
+_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_typer_error.log")
 def _excepthook(t, v, tb):
     with open(_LOG, "w", encoding="utf-8") as f:
         f.write("".join(traceback.format_exception(t, v, tb)))
@@ -49,30 +41,9 @@ if not API_KEY:
     raise SystemExit("请先设置环境变量 GROQ_API_KEY（见 README）")
 MODEL = "whisper-large-v3"
 PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
-# 显式超时：Groq SDK 默认 60s + 重试 2 次，网络抖动时能拖出 28s/70s
-API_TIMEOUT = 20.0
-PUNCT_TIMEOUT = 10.0
-API_RETRIES = 0
 HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
-# 提示音：akx/Notifications 的开源短音效（CC0），随脚一起打包
-# Sharp 0.15s / Taptap 0.24s / Beeper 0.30s，短而不刺耳
-SOUND_FILES = {
-    "start": "sounds/Sharp.wav",
-    "stop": "sounds/Taptap.wav",
-    "done": "sounds/Beeper.wav",
-}
-try:
-    OUT_DEVICE = sd.query_devices(kind="output")["index"]
-except Exception:
-    OUT_DEVICE = None
-
-def resource_path(rel):
-    """打包成 exe 后资源在 _MEIPASS，源码运行时就在脚本旁边。"""
-    if getattr(sys, "frozen", False):
-        return os.path.join(sys._MEIPASS, rel.replace("/", os.sep))
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), rel.replace("/", os.sep))
 # --------------------------------------
 
 # 只允许一个实例，重复双击不会开两个热键监听
@@ -137,7 +108,6 @@ busy = False
 chunks = []
 level = 0.0
 stream = None
-stop_time = None
 events = queue.Queue()
 
 # 录音时屏幕底部中间的小提示框（不抢焦点、不进任务栏）
@@ -169,52 +139,6 @@ def set_overlay(text, text_color, bar_color):
     for bar in bars:
         canvas.itemconfig(bar, fill=bar_color)
     overlay.deiconify()
-
-
-def log_event(msg):
-    """把各阶段耗时写进 sound.log，方便看到底慢在哪。"""
-    with open(_SOUND_LOG, "a", encoding="utf-8") as f:
-        f.write("%s %s\n" % (datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3], msg))
-
-
-def play_sound(name):
-    """播放短音效：用 winsound 异步播放，不阻塞 Tk 主线程，也不碰 PortAudio。"""
-    path = resource_path(SOUND_FILES[name])
-    log_event("sound %s enter" % name)
-    try:
-        import winsound
-        # SND_ASYNC 立刻返回；不经过 sounddevice，避免和麦克风流抢 PortAudio
-        winsound.PlaySound(
-            path,
-            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
-        )
-        result = "ok(win-async)"
-    except Exception as e:
-        # 非 Windows / winsound 不可用时，丢到独立线程用 sounddevice 兜底
-        def _fallback():
-            try:
-                with wave.open(path, "rb") as w:
-                    rate = w.getframerate()
-                    channels = w.getnchannels()
-                    width = w.getsampwidth()
-                    raw = w.readframes(w.getnframes())
-                if width == 2:
-                    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-                elif width == 4:
-                    samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-                else:
-                    samples = np.frombuffer(raw, dtype=np.uint8).astype(np.float32) / 128.0 - 1.0
-                if channels > 1:
-                    samples = samples.reshape(-1, channels).mean(axis=1)
-                with sd.OutputStream(samplerate=rate, channels=1,
-                                     dtype="float32", device=OUT_DEVICE) as ostream:
-                    ostream.write(samples)
-                log_event("sound %s ok(sd-thread)" % name)
-            except Exception as e2:
-                log_event("sound %s FAIL %r / %r" % (name, e, e2))
-        threading.Thread(target=_fallback, daemon=True).start()
-        result = "delegated(sd-thread)"
-    log_event("sound %s %s" % (name, result))
 
 # 关键：让提示窗口不抢走输入框的键盘焦点
 try:
@@ -296,7 +220,7 @@ def add_punctuation(text):
     if not _needs_punctuation(text):
         return text
     try:
-        resp = client.with_options(timeout=PUNCT_TIMEOUT, max_retries=API_RETRIES).chat.completions.create(
+        resp = client.chat.completions.create(
             model=PUNCT_MODEL,
             messages=[
                 {"role": "system", "content":
@@ -328,26 +252,19 @@ def transcribe_and_paste():
     global busy
     path = save_wav()
     ok = False          # False=失败，None=没识别到文字，True=成功
-    t0 = time.time()
-    log_event("api start model=%s" % MODEL)
     try:
         with open(path, "rb") as f:
-            resp = client.with_options(timeout=API_TIMEOUT, max_retries=API_RETRIES).audio.transcriptions.create(
+            resp = client.audio.transcriptions.create(
                 file=("audio.wav", f.read()),
                 model=MODEL,
                 response_format="json",
                 temperature=0,
             )
         text = (resp.text or "").strip()
-        t1 = time.time()
-        log_event("api done %.2fs textlen=%d" % (t1 - t0, len(text)))
         if not text:
             ok = None
-            log_event("empty")
         else:
             text = add_punctuation(text)
-            t2 = time.time()
-            log_event("punct done %.2fs" % (t2 - t1))
             insert_transcript(text)   # 先存历史，粘贴失败也不丢
             old = pyperclip.paste()
             pyperclip.copy(text)
@@ -357,44 +274,37 @@ def transcribe_and_paste():
                 pyperclip.copy(old)
             print("已输入:", text)
             ok = True
-            log_event("paste done %.2fs total %.2fs" %
-                      (time.time() - t2, time.time() - (stop_time or t0)))
     except Exception as e:
         print("识别失败:", e)
-        log_event("error %.2fs %r" % (time.time() - t0, e))
     finally:
+        busy = False
         try:
             os.remove(path)
         except OSError:
             pass
         events.put("empty" if ok is None else ("done" if ok else "error"))
-        busy = False
 
 
 def toggle():
     """按一次开始录，再按一次结束并识别。"""
-    global recording, stream, busy, stop_time
+    global recording, stream, busy
     if busy:
         return
     if not recording:
         chunks.clear()
         level = 0.0
         recording = True
-        # 先响提示音，再开麦克风，免得录音设备把喇叭占住听不到声音
-        set_overlay("● 录音中…", "#ff5c5c", "#4ade80")
-        play_sound("start")
         stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16", callback=audio_cb)
         stream.start()
+        set_overlay("● 录音中…", "#ff5c5c", "#4ade80")
         print("开始录音…")
     else:
         recording = False
-        stop_time = time.time()
         if stream is not None:
             stream.stop()
             stream.close()
             stream = None
-        # 先响一声，再把画面切成处理中；小窗一直留着直到文字真正粘进去
-        play_sound("stop")
+        # 录音一停就切成处理中，小窗一直留着直到文字真正粘进去
         set_overlay("● 处理中…", "#fbbf24", "#fbbf24")
         print("录音结束，正在识别…")
         if not chunks:
@@ -412,7 +322,6 @@ def poll_events():
             open_history()
         elif ev == "done":
             overlay.withdraw()
-            play_sound("done")
         elif ev == "error":
             canvas.itemconfig(status_label, text="● 识别失败", fill="#ff5c5c")
             root.after(1500, overlay.withdraw)
@@ -556,13 +465,8 @@ def setup_tray():
     return icon
 
 
-def on_toggle_hotkey():
-    log_event("hotkey toggle")
-    events.put(1)
-
-
 listener = keyboard.GlobalHotKeys({
-    HOTKEY: on_toggle_hotkey,
+    HOTKEY: lambda: events.put(1),
     HISTORY_HOTKEY: lambda: events.put("history"),
 })
 threading.Thread(target=listener.run, daemon=True).start()
