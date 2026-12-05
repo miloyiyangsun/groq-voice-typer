@@ -47,7 +47,8 @@ HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
 # 圆润提示音，每个音符是 (频率Hz, 时长ms, 起始延迟ms)
-START_SOUND = [(880, 140, 0)]                 # 开始录音
+START_SOUND = [(880, 140, 0)]                 # 按下热键、开始录音前
+STOP_SOUND = [(740, 120, 0)]                  # 再按热键、结束录音时
 DONE_SOUND = [(659, 180, 0), (880, 240, 90)]  # 处理完、文字已粘贴
 # --------------------------------------
 
@@ -335,10 +336,11 @@ def toggle():
         chunks.clear()
         level = 0.0
         recording = True
-        stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16", callback=audio_cb)
-        stream.start()
+        # 先响提示音，再开麦克风，免得录音设备把喇叭占住听不到声音
         set_overlay("● 录音中…", "#ff5c5c", "#4ade80")
         play_sound(START_SOUND)
+        stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16", callback=audio_cb)
+        stream.start()
         print("开始录音…")
     else:
         recording = False
@@ -346,7 +348,8 @@ def toggle():
             stream.stop()
             stream.close()
             stream = None
-        # 录音一停就切成处理中，小窗一直留着直到文字真正粘进去
+        # 先响一声，再把画面切成处理中；小窗一直留着直到文字真正粘进去
+        play_sound(STOP_SOUND)
         set_overlay("● 处理中…", "#fbbf24", "#fbbf24")
         print("录音结束，正在识别…")
         if not chunks:
