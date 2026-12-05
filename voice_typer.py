@@ -19,6 +19,7 @@ import sys
 import sqlite3
 import datetime
 import difflib
+import random
 import traceback
 
 # pythonw / exe 启动时没有控制台，出错写进固定位置的日志，方便排查
@@ -51,10 +52,10 @@ PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
 HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
-# 圆润提示音，每个音符是 (频率Hz, 时长ms, 起始延迟ms)
-START_SOUND = [(880, 200, 0)]                 # 按下热键、开始录音前
-STOP_SOUND = [(740, 180, 0)]                  # 再按热键、结束录音时
-DONE_SOUND = [(659, 220, 0), (880, 300, 100)]  # 处理完、文字已粘贴
+# 经典短信式提示音，每个音符是 (频率Hz, 时长ms, 起始延迟ms)
+START_SOUND = [(783.99, 190, 0)]                  # G5，按下热键、开始录音前
+STOP_SOUND = [(659.25, 180, 0)]                   # E5，再按热键、结束录音时
+DONE_SOUND = [(783.99, 170, 0), (523.25, 240, 90)]  # G5→C5，处理完、文字已粘贴
 CHIME_SR = 22050
 try:
     OUT_DEVICE = sd.query_devices(kind="output")["index"]
@@ -158,9 +159,13 @@ def set_overlay(text, text_color, bar_color):
 
 
 def _make_chime(notes):
-    """生成一小段柔和的 ding 声：正弦波 + 轻谐波 + 起音/衰减包络，存成内存 WAV。"""
-    sr = 22050
+    """生成木琴/钟琴质感的短提示音：非整数泛音 + 柔和击打瞬态 + 平滑包络。"""
+    sr = CHIME_SR
     frames = bytearray()
+    # 非整数泛音比，避免纯正弦那种电子哔声；高次泛音衰减更快
+    partials = ((1.0, 1.00, 1.00), (2.01, 0.32, 0.55),
+                (3.83, 0.14, 0.38), (5.42, 0.06, 0.25))
+    noise = 0.0
     for freq, ms, delay_ms in notes:
         lead = int(sr * delay_ms / 1000)
         if lead:
@@ -169,11 +174,19 @@ def _make_chime(notes):
         dur = ms / 1000.0
         for i in range(n):
             t = i / sr
-            attack = min(1.0, i / (sr * 0.008))     # 8ms 起音，不刺耳
-            decay = math.exp(-3.0 * t / dur)        # 指数衰减，像敲击后的余音
-            env = attack * decay
-            s = math.sin(2 * math.pi * freq * t) + 0.22 * math.sin(2 * math.pi * 2 * freq * t)
-            v = int(max(-1.0, min(1.0, s * env * 0.7)) * 32767)
+            # 5ms 起音、8ms 尾音淡出，去掉爆音
+            attack = min(1.0, i / (sr * 0.005))
+            release = min(1.0, (n - i) / (sr * 0.008))
+            env = attack * release
+            s = 0.0
+            for ratio, amp, decay in partials:
+                s += amp * math.exp(-3.2 * decay * t / dur) * math.sin(
+                    2 * math.pi * freq * ratio * t)
+            # 12ms 内一点点柔和的击打噪声，让音头像被敲响
+            if t < 0.012:
+                noise = noise * 0.6 + (random.random() * 2 - 1) * 0.4
+                s += noise * 0.10 * math.exp(-t / 0.004)
+            v = int(max(-1.0, min(1.0, s * env * 0.6)) * 32767)
             frames.extend(struct.pack("<h", v))
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -190,7 +203,10 @@ def play_sound(notes, name="cue"):
     pcm = _make_chime(notes)
     with open(path, "wb") as f:
         f.write(pcm)
-    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    # 必须跳过 WAV 头，否则那 44 个字节会被当成声音放出来，听起来很机械
+    with wave.open(io.BytesIO(pcm), "rb") as w:
+        raw = w.readframes(w.getnframes())
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
     try:
         with sd.OutputStream(samplerate=CHIME_SR, channels=1,
                              dtype="float32", device=OUT_DEVICE) as ostream:
