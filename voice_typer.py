@@ -44,6 +44,8 @@ PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
 HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
+START_BEEP = [(880, 70)]            # 按下热键开始录音时的提示音（频率Hz, 毫秒）
+DONE_BEEP = [(659, 90), (880, 130)] # 处理完、文字已粘贴时的结束音
 # --------------------------------------
 
 # 只允许一个实例，重复双击不会开两个热键监听
@@ -139,6 +141,16 @@ def set_overlay(text, text_color, bar_color):
     for bar in bars:
         canvas.itemconfig(bar, fill=bar_color)
     overlay.deiconify()
+
+
+def play_beep(tones):
+    """Windows 自带蜂鸣，不用额外音频文件。非 Windows 或没声音就静默跳过。"""
+    try:
+        import winsound
+        for freq, ms in tones:
+            winsound.Beep(freq, ms)
+    except Exception:
+        pass
 
 # 关键：让提示窗口不抢走输入框的键盘焦点
 try:
@@ -297,6 +309,7 @@ def toggle():
         stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16", callback=audio_cb)
         stream.start()
         set_overlay("● 录音中…", "#ff5c5c", "#4ade80")
+        play_beep(START_BEEP)
         print("开始录音…")
     else:
         recording = False
@@ -322,6 +335,7 @@ def poll_events():
             open_history()
         elif ev == "done":
             overlay.withdraw()
+            play_beep(DONE_BEEP)
         elif ev == "error":
             canvas.itemconfig(status_label, text="● 识别失败", fill="#ff5c5c")
             root.after(1500, overlay.withdraw)
