@@ -21,8 +21,12 @@ import datetime
 import difflib
 import traceback
 
-# pythonw 启动时没有控制台，出错写进日志文件方便排查
-_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_typer_error.log")
+# pythonw / exe 启动时没有控制台，出错写进固定位置的日志，方便排查
+_LOG_DIR = os.path.join(
+    os.getenv("APPDATA") or os.path.expanduser("~"), "voice_typer"
+)
+os.makedirs(_LOG_DIR, exist_ok=True)
+_LOG = os.path.join(_LOG_DIR, "voice_typer_error.log")
 def _excepthook(t, v, tb):
     with open(_LOG, "w", encoding="utf-8") as f:
         f.write("".join(traceback.format_exception(t, v, tb)))
