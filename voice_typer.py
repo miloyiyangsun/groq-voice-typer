@@ -55,6 +55,11 @@ HISTORY_DAYS = 15           # 历史保留天数
 START_SOUND = [(880, 200, 0)]                 # 按下热键、开始录音前
 STOP_SOUND = [(740, 180, 0)]                  # 再按热键、结束录音时
 DONE_SOUND = [(659, 220, 0), (880, 300, 100)]  # 处理完、文字已粘贴
+CHIME_SR = 22050
+try:
+    OUT_DEVICE = sd.query_devices(kind="output")["index"]
+except Exception:
+    OUT_DEVICE = None
 # --------------------------------------
 
 # 只允许一个实例，重复双击不会开两个热键监听
@@ -180,18 +185,27 @@ def _make_chime(notes):
 
 
 def play_sound(notes, name="cue"):
-    """播放圆润提示音，并把每次调用记到 sound.log，方便查为什么没响。"""
+    """用 sounddevice 直接写输出设备，绕开 Windows 系统提示音的路由切换。"""
     path = os.path.join(_LOG_DIR, "cue.wav")
+    pcm = _make_chime(notes)
+    with open(path, "wb") as f:
+        f.write(pcm)
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     try:
-        with open(path, "wb") as f:
-            f.write(_make_chime(notes))
-        import winsound
-        winsound.PlaySound(path, winsound.SND_FILENAME)
-        result = "ok"
+        with sd.OutputStream(samplerate=CHIME_SR, channels=1,
+                             dtype="float32", device=OUT_DEVICE) as ostream:
+            ostream.write(samples)
+        result = "ok(sd)"
     except Exception as e:
-        result = "FAIL %r" % (e,)
-        with open(_LOG, "a", encoding="utf-8") as f:
-            f.write("提示音播放失败(%s): %r\n" % (name, e))
+        # 输出设备打不开时退回系统提示音，至少还有声音
+        try:
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME)
+            result = "ok(win)"
+        except Exception as e2:
+            result = "FAIL %r / %r" % (e, e2)
+            with open(_LOG, "a", encoding="utf-8") as f:
+                f.write("提示音播放失败(%s): %r / %r\n" % (name, e, e2))
     with open(_SOUND_LOG, "a", encoding="utf-8") as f:
         f.write("%s %s %s\n" % (datetime.datetime.now().strftime("%H:%M:%S"), name, result))
 
