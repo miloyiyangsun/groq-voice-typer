@@ -7,7 +7,9 @@
 运行:    python voice_typer.py
 """
 import os
+import io
 import math
+import struct
 import time
 import wave
 import tempfile
@@ -44,8 +46,9 @@ PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
 HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
-START_BEEP = [(880, 70)]            # 按下热键开始录音时的提示音（频率Hz, 毫秒）
-DONE_BEEP = [(659, 90), (880, 130)] # 处理完、文字已粘贴时的结束音
+# 圆润提示音，每个音符是 (频率Hz, 时长ms, 起始延迟ms)
+START_SOUND = [(880, 140, 0)]                 # 开始录音
+DONE_SOUND = [(659, 180, 0), (880, 240, 90)]  # 处理完、文字已粘贴
 # --------------------------------------
 
 # 只允许一个实例，重复双击不会开两个热键监听
@@ -143,12 +146,38 @@ def set_overlay(text, text_color, bar_color):
     overlay.deiconify()
 
 
-def play_beep(tones):
-    """Windows 自带蜂鸣，不用额外音频文件。非 Windows 或没声音就静默跳过。"""
+def _make_chime(notes):
+    """生成一小段柔和的 ding 声：正弦波 + 轻谐波 + 起音/衰减包络，存成内存 WAV。"""
+    sr = 22050
+    frames = bytearray()
+    for freq, ms, delay_ms in notes:
+        lead = int(sr * delay_ms / 1000)
+        if lead:
+            frames.extend(b"\x00\x00" * lead)
+        n = int(sr * ms / 1000)
+        dur = ms / 1000.0
+        for i in range(n):
+            t = i / sr
+            attack = min(1.0, i / (sr * 0.008))     # 8ms 起音，不刺耳
+            decay = math.exp(-3.0 * t / dur)        # 指数衰减，像敲击后的余音
+            env = attack * decay
+            s = math.sin(2 * math.pi * freq * t) + 0.22 * math.sin(2 * math.pi * 2 * freq * t)
+            v = int(max(-1.0, min(1.0, s * env * 0.28)) * 32767)
+            frames.extend(struct.pack("<h", v))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+def play_sound(notes):
+    """播放圆润提示音。Windows 用 winsound；其他平台或没声音就静默跳过。"""
     try:
         import winsound
-        for freq, ms in tones:
-            winsound.Beep(freq, ms)
+        winsound.PlaySound(_make_chime(notes), winsound.SND_MEMORY)
     except Exception:
         pass
 
@@ -309,7 +338,7 @@ def toggle():
         stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16", callback=audio_cb)
         stream.start()
         set_overlay("● 录音中…", "#ff5c5c", "#4ade80")
-        play_beep(START_BEEP)
+        play_sound(START_SOUND)
         print("开始录音…")
     else:
         recording = False
@@ -335,7 +364,7 @@ def poll_events():
             open_history()
         elif ev == "done":
             overlay.withdraw()
-            play_beep(DONE_BEEP)
+            play_sound(DONE_SOUND)
         elif ev == "error":
             canvas.itemconfig(status_label, text="● 识别失败", fill="#ff5c5c")
             root.after(1500, overlay.withdraw)
