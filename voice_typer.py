@@ -47,9 +47,9 @@ HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
 # 圆润提示音，每个音符是 (频率Hz, 时长ms, 起始延迟ms)
-START_SOUND = [(880, 140, 0)]                 # 按下热键、开始录音前
-STOP_SOUND = [(740, 120, 0)]                  # 再按热键、结束录音时
-DONE_SOUND = [(659, 180, 0), (880, 240, 90)]  # 处理完、文字已粘贴
+START_SOUND = [(880, 200, 0)]                 # 按下热键、开始录音前
+STOP_SOUND = [(740, 180, 0)]                  # 再按热键、结束录音时
+DONE_SOUND = [(659, 220, 0), (880, 300, 100)]  # 处理完、文字已粘贴
 # --------------------------------------
 
 # 只允许一个实例，重复双击不会开两个热键监听
@@ -163,7 +163,7 @@ def _make_chime(notes):
             decay = math.exp(-3.0 * t / dur)        # 指数衰减，像敲击后的余音
             env = attack * decay
             s = math.sin(2 * math.pi * freq * t) + 0.22 * math.sin(2 * math.pi * 2 * freq * t)
-            v = int(max(-1.0, min(1.0, s * env * 0.28)) * 32767)
+            v = int(max(-1.0, min(1.0, s * env * 0.7)) * 32767)
             frames.extend(struct.pack("<h", v))
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -175,12 +175,13 @@ def _make_chime(notes):
 
 
 def play_sound(notes):
-    """播放圆润提示音。Windows 用 winsound；其他平台或没声音就静默跳过。"""
+    """播放圆润提示音。Windows 用 winsound；失败时写进日志，不再静默。"""
     try:
         import winsound
         winsound.PlaySound(_make_chime(notes), winsound.SND_MEMORY)
-    except Exception:
-        pass
+    except Exception as e:
+        with open(_LOG, "a", encoding="utf-8") as f:
+            f.write("提示音播放失败: %r\n" % (e,))
 
 # 关键：让提示窗口不抢走输入框的键盘焦点
 try:
