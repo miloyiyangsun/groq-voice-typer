@@ -27,6 +27,7 @@ _LOG_DIR = os.path.join(
 )
 os.makedirs(_LOG_DIR, exist_ok=True)
 _LOG = os.path.join(_LOG_DIR, "voice_typer_error.log")
+_SOUND_LOG = os.path.join(_LOG_DIR, "sound.log")
 def _excepthook(t, v, tb):
     with open(_LOG, "w", encoding="utf-8") as f:
         f.write("".join(traceback.format_exception(t, v, tb)))
@@ -178,14 +179,21 @@ def _make_chime(notes):
     return buf.getvalue()
 
 
-def play_sound(notes):
-    """播放圆润提示音。Windows 用 winsound；失败时写进日志，不再静默。"""
+def play_sound(notes, name="cue"):
+    """播放圆润提示音，并把每次调用记到 sound.log，方便查为什么没响。"""
+    path = os.path.join(_LOG_DIR, "cue.wav")
     try:
+        with open(path, "wb") as f:
+            f.write(_make_chime(notes))
         import winsound
-        winsound.PlaySound(_make_chime(notes), winsound.SND_MEMORY)
+        winsound.PlaySound(path, winsound.SND_FILENAME)
+        result = "ok"
     except Exception as e:
+        result = "FAIL %r" % (e,)
         with open(_LOG, "a", encoding="utf-8") as f:
-            f.write("提示音播放失败: %r\n" % (e,))
+            f.write("提示音播放失败(%s): %r\n" % (name, e))
+    with open(_SOUND_LOG, "a", encoding="utf-8") as f:
+        f.write("%s %s %s\n" % (datetime.datetime.now().strftime("%H:%M:%S"), name, result))
 
 # 关键：让提示窗口不抢走输入框的键盘焦点
 try:
@@ -343,7 +351,7 @@ def toggle():
         recording = True
         # 先响提示音，再开麦克风，免得录音设备把喇叭占住听不到声音
         set_overlay("● 录音中…", "#ff5c5c", "#4ade80")
-        play_sound(START_SOUND)
+        play_sound(START_SOUND, "start")
         stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16", callback=audio_cb)
         stream.start()
         print("开始录音…")
@@ -354,7 +362,7 @@ def toggle():
             stream.close()
             stream = None
         # 先响一声，再把画面切成处理中；小窗一直留着直到文字真正粘进去
-        play_sound(STOP_SOUND)
+        play_sound(STOP_SOUND, "stop")
         set_overlay("● 处理中…", "#fbbf24", "#fbbf24")
         print("录音结束，正在识别…")
         if not chunks:
@@ -372,7 +380,7 @@ def poll_events():
             open_history()
         elif ev == "done":
             overlay.withdraw()
-            play_sound(DONE_SOUND)
+            play_sound(DONE_SOUND, "done")
         elif ev == "error":
             canvas.itemconfig(status_label, text="● 识别失败", fill="#ff5c5c")
             root.after(1500, overlay.withdraw)
