@@ -47,8 +47,12 @@ from pynput import keyboard
 API_KEY = os.environ.get("GROQ_API_KEY")
 if not API_KEY:
     raise SystemExit("请先设置环境变量 GROQ_API_KEY（见 README）")
-MODEL = "whisper-large-v3-turbo"   # 比 whisper-large-v3 快很多，中文识别够用
+MODEL = "whisper-large-v3"
 PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
+# 显式超时：Groq SDK 默认 60s + 重试 2 次，网络抖动时能拖出 28s/70s
+API_TIMEOUT = 20.0
+PUNCT_TIMEOUT = 10.0
+API_RETRIES = 0
 HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
@@ -174,37 +178,43 @@ def log_event(msg):
 
 
 def play_sound(name):
-    """播放 akx/Notifications 的开源短音效，直接写输出设备。"""
+    """播放短音效：用 winsound 异步播放，不阻塞 Tk 主线程，也不碰 PortAudio。"""
     path = resource_path(SOUND_FILES[name])
+    log_event("sound %s enter" % name)
     try:
-        with wave.open(path, "rb") as w:
-            rate = w.getframerate()
-            channels = w.getnchannels()
-            width = w.getsampwidth()
-            raw = w.readframes(w.getnframes())
-        if width == 2:
-            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        elif width == 4:
-            samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-        else:
-            samples = np.frombuffer(raw, dtype=np.uint8).astype(np.float32) / 128.0 - 1.0
-        if channels > 1:
-            samples = samples.reshape(-1, channels).mean(axis=1)
-        with sd.OutputStream(samplerate=rate, channels=1,
-                             dtype="float32", device=OUT_DEVICE) as ostream:
-            ostream.write(samples)
-        result = "ok(sd)"
+        import winsound
+        # SND_ASYNC 立刻返回；不经过 sounddevice，避免和麦克风流抢 PortAudio
+        winsound.PlaySound(
+            path,
+            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+        )
+        result = "ok(win-async)"
     except Exception as e:
-        # 输出设备打不开时退回系统提示音，至少还有声音
-        try:
-            import winsound
-            winsound.PlaySound(path, winsound.SND_FILENAME)
-            result = "ok(win)"
-        except Exception as e2:
-            result = "FAIL %r / %r" % (e, e2)
-            with open(_LOG, "a", encoding="utf-8") as f:
-                f.write("提示音播放失败(%s): %r / %r\n" % (name, e, e2))
-    log_event("%s %s" % (name, result))
+        # 非 Windows / winsound 不可用时，丢到独立线程用 sounddevice 兜底
+        def _fallback():
+            try:
+                with wave.open(path, "rb") as w:
+                    rate = w.getframerate()
+                    channels = w.getnchannels()
+                    width = w.getsampwidth()
+                    raw = w.readframes(w.getnframes())
+                if width == 2:
+                    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                elif width == 4:
+                    samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+                else:
+                    samples = np.frombuffer(raw, dtype=np.uint8).astype(np.float32) / 128.0 - 1.0
+                if channels > 1:
+                    samples = samples.reshape(-1, channels).mean(axis=1)
+                with sd.OutputStream(samplerate=rate, channels=1,
+                                     dtype="float32", device=OUT_DEVICE) as ostream:
+                    ostream.write(samples)
+                log_event("sound %s ok(sd-thread)" % name)
+            except Exception as e2:
+                log_event("sound %s FAIL %r / %r" % (name, e, e2))
+        threading.Thread(target=_fallback, daemon=True).start()
+        result = "delegated(sd-thread)"
+    log_event("sound %s %s" % (name, result))
 
 # 关键：让提示窗口不抢走输入框的键盘焦点
 try:
@@ -286,7 +296,7 @@ def add_punctuation(text):
     if not _needs_punctuation(text):
         return text
     try:
-        resp = client.chat.completions.create(
+        resp = client.with_options(timeout=PUNCT_TIMEOUT, max_retries=API_RETRIES).chat.completions.create(
             model=PUNCT_MODEL,
             messages=[
                 {"role": "system", "content":
@@ -322,7 +332,7 @@ def transcribe_and_paste():
     log_event("api start model=%s" % MODEL)
     try:
         with open(path, "rb") as f:
-            resp = client.audio.transcriptions.create(
+            resp = client.with_options(timeout=API_TIMEOUT, max_retries=API_RETRIES).audio.transcriptions.create(
                 file=("audio.wav", f.read()),
                 model=MODEL,
                 response_format="json",
@@ -353,12 +363,12 @@ def transcribe_and_paste():
         print("识别失败:", e)
         log_event("error %.2fs %r" % (time.time() - t0, e))
     finally:
-        busy = False
         try:
             os.remove(path)
         except OSError:
             pass
         events.put("empty" if ok is None else ("done" if ok else "error"))
+        busy = False
 
 
 def toggle():
@@ -546,8 +556,13 @@ def setup_tray():
     return icon
 
 
+def on_toggle_hotkey():
+    log_event("hotkey toggle")
+    events.put(1)
+
+
 listener = keyboard.GlobalHotKeys({
-    HOTKEY: lambda: events.put(1),
+    HOTKEY: on_toggle_hotkey,
     HISTORY_HOTKEY: lambda: events.put("history"),
 })
 threading.Thread(target=listener.run, daemon=True).start()
