@@ -17,7 +17,11 @@ import sys
 import sqlite3
 import datetime
 import difflib
+import json
 import traceback
+from ctypes import wintypes
+
+PREVIEW = "--preview-overlay" in sys.argv
 
 # pythonw 启动时没有控制台，出错写进日志文件方便排查
 _LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_typer_error.log")
@@ -29,6 +33,7 @@ sys.excepthook = _excepthook
 import numpy as np
 import sounddevice as sd
 import pyautogui
+pyautogui.PAUSE = 0          # 去掉默认 0.1 秒停顿，粘贴不走 pyautogui 也用不到
 import pyperclip
 import tkinter as tk
 import customtkinter as ctk
@@ -36,24 +41,313 @@ from groq import Groq
 from pynput import keyboard
 
 # ---------------- 配置 ----------------
-API_KEY = os.environ.get("GROQ_API_KEY")
-if not API_KEY:
-    raise SystemExit("请先设置环境变量 GROQ_API_KEY（见 README）")
+# ---------------- 配置 ----------------
+SELF_TEST = "--self-test" in sys.argv
+
+
+def config_dir():
+    """配置文件目录：Windows 用 APPDATA，macOS 用 Application Support，其他用 ~/.voice_typer。"""
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "voice_typer")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/voice_typer")
+    return os.path.expanduser("~/.voice_typer")
+
+
+def _saved_api_key():
+    try:
+        with open(os.path.join(config_dir(), "config.json"), "r", encoding="utf-8") as f:
+            key = json.load(f).get("api_key", "")
+        return key.strip() if isinstance(key, str) else ""
+    except Exception:
+        return ""
+
+
+def _ask_api_key():
+    """没有环境变量也没有配置文件时，弹一个小输入框让用户粘贴 key。"""
+    dialog = ctk.CTk()
+    dialog.title("Groq API Key")
+    dialog.geometry("460x160")
+    dialog.resizable(False, False)
+    dialog.attributes("-topmost", True)
+    ctk.CTkLabel(dialog, text="请粘贴 Groq API key（只保存在本机配置文件）").pack(
+        padx=16, pady=(16, 8), anchor="w")
+    entry = ctk.CTkEntry(dialog, width=420, show="*")
+    entry.pack(padx=16, pady=(0, 12))
+    result = {"key": ""}
+
+    def confirm():
+        result["key"] = entry.get().strip()
+        dialog.destroy()
+
+    ctk.CTkButton(dialog, text="保存并启动", command=confirm).pack(pady=(0, 12))
+    entry.focus()
+    dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+    dialog.mainloop()
+    key = result["key"]
+    if key:
+        try:
+            cfg = config_dir()
+            os.makedirs(cfg, exist_ok=True)
+            with open(os.path.join(cfg, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"api_key": key}, f)
+        except OSError:
+            pass
+    return key
+
+
+def get_api_key(allow_prompt=True):
+    """环境变量 -> 本机 config.json -> 用户粘贴；取消则退出。"""
+    key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    if key:
+        return key
+    key = _saved_api_key()
+    if key:
+        return key
+    return _ask_api_key() if allow_prompt else ""
+
+
+API_KEY = "" if PREVIEW else get_api_key(allow_prompt=not SELF_TEST)
 MODEL = "whisper-large-v3"
+WHISPER_PROMPT = "以下是普通话的句子，请使用中文标点符号。"
 PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
 HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
 # --------------------------------------
 
-# 只允许一个实例，重复双击不会开两个热键监听
+# 只允许一个实例，重复双击不会开两个热键监听；预览模式跳过
 import ctypes
-_MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\VoiceTyperSingleInstance")
-if ctypes.windll.kernel32.GetLastError() == 183:
+if not (PREVIEW or SELF_TEST):
+    _MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\VoiceTyperSingleInstance")
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        sys.exit(0)
+
+client = None if (PREVIEW or SELF_TEST) else Groq(api_key=API_KEY, timeout=30, max_retries=1)
+try:
+    sr = int(sd.query_devices(kind="input")["default_samplerate"])
+except Exception:
+    sr = 16000
+
+APP_DIR = config_dir()
+os.makedirs(APP_DIR, exist_ok=True)
+RUN_LOG = os.path.join(APP_DIR, "run.log")
+_LOG_LOCK = threading.Lock()
+
+
+def log(msg):
+    """只写时间和数字，绝不写识别文字或 API key。"""
+    try:
+        line = (time.strftime("%Y-%m-%d %H:%M:%S")
+                + ".%03d | " % (int(time.time() * 1000) % 1000) + str(msg) + "\n")
+        with _LOG_LOCK:
+            try:
+                if os.path.getsize(RUN_LOG) > 1024 * 1024:
+                    with open(RUN_LOG, "rb") as f:
+                        f.seek(-204800, os.SEEK_END)
+                        tail = f.read()
+                    with open(RUN_LOG, "wb") as f:
+                        f.write(tail)
+            except OSError:
+                pass
+            with open(RUN_LOG, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception:
+        pass
+
+
+if SELF_TEST:
+    """只验证 key 和 Groq 连通性：不建界面、不开麦克风、不注册热键。"""
+    try:
+        _test_client = Groq(api_key=API_KEY, timeout=30, max_retries=1)
+        _test_client.models.list()
+        log("self_test ok")
+    except Exception as e:
+        log("self_test_error %s" % type(e).__name__)
     sys.exit(0)
 
-client = Groq(api_key=API_KEY)
-sr = int(sd.query_devices(kind="input")["default_samplerate"])
+
+# ---------------- 提示音：常驻静音输出流 + 内存波形 ----------------
+def bundled_sound_path():
+    """打包后的提示音在 sys._MEIPASS 下，源码运行时在脚本同目录的 assets/sounds。"""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        base = sys._MEIPASS
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "assets", "sounds", "start.wav")
+
+
+SOUND_PATH = bundled_sound_path()
+if not os.path.isfile(SOUND_PATH):
+    SOUND_PATH = os.path.join(APP_DIR, "voice_start.wav")
+_RAW = None          # 原始 wav，float32 (frames, channels)
+_RAW_SR = 0
+_OUT = None          # 常驻输出流
+_OUT_SR = 0
+_OUT_CH = 1
+_SOUND = None        # 重采样后待播的样本
+_SOUND_POS = 0
+_SOUND_LOCK = threading.Lock()
+_SOUND_METHOD = "winsound"
+
+
+def _load_start_sound():
+    global _RAW, _RAW_SR
+    try:
+        with wave.open(SOUND_PATH, "rb") as wf:
+            rate, ch, width, n = (wf.getframerate(), wf.getnchannels(),
+                                  wf.getsampwidth(), wf.getnframes())
+            raw = wf.readframes(n)
+        if width == 2:
+            arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        elif width == 4:
+            arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+        else:
+            raise ValueError("unsupported sample width")
+        arr = arr.reshape(-1, ch)
+        _RAW, _RAW_SR = arr, rate
+        log("sound_loaded sr=%d ch=%d frames=%d" % (rate, ch, len(arr)))
+        return True
+    except Exception as e:
+        log("sound_load_error %s" % type(e).__name__)
+        return False
+
+
+def _prepare_sound(out_sr, out_ch):
+    if _RAW is None:
+        return None
+    arr = _RAW
+    if _RAW_SR != out_sr:
+        count = int(round(len(arr) * out_sr / _RAW_SR))
+        src = np.arange(len(arr), dtype=np.float64)
+        dst = np.linspace(0, len(arr) - 1, count)
+        arr = np.stack([np.interp(dst, src, arr[:, c]) for c in range(arr.shape[1])], axis=1)
+    if arr.shape[1] < out_ch:
+        arr = np.repeat(arr[:, :1], out_ch, axis=1)
+    else:
+        arr = arr[:, :out_ch]
+    return np.ascontiguousarray((arr * 0.9).astype(np.float32))
+
+
+def _out_cb(outdata, frames, time_info, status):
+    global _SOUND_POS
+    outdata[:] = 0.0
+    try:
+        with _SOUND_LOCK:
+            sound, pos = _SOUND, _SOUND_POS
+        if sound is None or pos >= len(sound):
+            return
+        n = min(frames, len(sound) - pos)
+        outdata[:n] = sound[pos:pos + n]
+        with _SOUND_LOCK:
+            _SOUND_POS = pos + n
+    except Exception:
+        pass
+
+
+def _open_output():
+    """常驻输出流：优先 WASAPI 低延迟（约 3ms），失败退 MME，再退 winsound。"""
+    global _OUT, _OUT_SR, _OUT_CH, _SOUND, _SOUND_METHOD
+    if _RAW is None:
+        _SOUND_METHOD = "winsound"
+        return False
+
+    def open_stream(dev_idx, blocksize):
+        dev = sd.query_devices(dev_idx)
+        out_sr = int(dev["default_samplerate"])
+        out_ch = max(1, min(int(dev["max_output_channels"]), 8))
+        sound = _prepare_sound(out_sr, out_ch)
+        kw = dict(device=dev_idx, samplerate=out_sr, channels=out_ch,
+                  dtype="float32", latency="low", callback=_out_cb)
+        if blocksize:
+            kw["blocksize"] = blocksize
+        stream = None
+        try:
+            stream = sd.OutputStream(**kw)
+            stream.start()
+        except Exception:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            raise
+        return stream, dev, out_sr, out_ch, sound
+
+    def commit(stream, dev, out_sr, out_ch, sound, api_name, blocksize):
+        global _OUT, _OUT_SR, _OUT_CH, _SOUND, _SOUND_METHOD
+        _OUT, _OUT_SR, _OUT_CH, _SOUND = stream, out_sr, out_ch, sound
+        _SOUND_METHOD = "sounddevice"
+        latency = float(getattr(stream, "latency", 0.0) or 0.0)
+        log("sound_output_open hostapi=%s device=%s sr=%d ch=%d latency=%.3f blocksize=%d"
+            % (api_name, dev["name"], out_sr, out_ch, latency, blocksize or 0))
+        return True
+
+    # 1) Windows WASAPI 默认输出：MME 的默认延迟约 90~180ms，声音会明显晚于提示框
+    try:
+        hostapis = sd.query_hostapis()
+        api_idx = next((i for i, a in enumerate(hostapis)
+                        if "WASAPI" in str(a.get("name", "")).upper()), None)
+        if api_idx is not None:
+            dev_idx = hostapis[api_idx].get("default_output_device", -1)
+            if dev_idx is not None and int(dev_idx) >= 0:
+                api_name = hostapis[api_idx]["name"]
+                for blocksize in (256, 0):   # 256 打不开就让系统决定
+                    try:
+                        result = open_stream(int(dev_idx), blocksize)
+                    except Exception:
+                        continue
+                    return commit(result[0], result[1], result[2],
+                                  result[3], result[4], api_name, blocksize)
+    except Exception:
+        pass
+
+    # 2) 退回原来的默认输出设备，但同样要求低延迟
+    try:
+        dev = sd.query_devices(kind="output")
+        result = open_stream(int(dev["index"]), 0)
+        api_name = sd.query_hostapis()[dev["hostapi"]]["name"]
+        return commit(result[0], result[1], result[2],
+                      result[3], result[4], api_name, 0)
+    except Exception as e:
+        log("sound_output_open_error %s" % type(e).__name__)
+        _SOUND_METHOD = "winsound"
+        return False
+
+
+def play_start_sound():
+    """开麦之前调用：常驻流混音播放；流失效时重开一次，再退回 winsound。"""
+    global _SOUND_POS, _OUT, _SOUND_METHOD
+    t0 = time.perf_counter()
+    method = "winsound"
+    try:
+        if _OUT is not None and not getattr(_OUT, "active", False):
+            log("sound_output_restart")
+            try:
+                _OUT.stop()
+                _OUT.close()
+            except Exception:
+                pass
+            _OUT = None
+            _open_output()
+        if _OUT is not None and getattr(_OUT, "active", False) and _SOUND is not None:
+            with _SOUND_LOCK:
+                _SOUND_POS = 0
+            method = "sounddevice"
+        else:
+            import winsound
+            winsound.PlaySound(SOUND_PATH,
+                               winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+    except Exception as e:
+        log("sound_error %s" % type(e).__name__)
+        try:
+            import winsound
+            winsound.PlaySound(SOUND_PATH,
+                               winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        except Exception:
+            pass
+    _SOUND_METHOD = method
+    log("sound method=%s ms=%d" % (method, int((time.perf_counter() - t0) * 1000)))
 
 
 # ---------------- 本地历史（SQLite，保留 15 天） ----------------
@@ -110,48 +404,286 @@ level = 0.0
 stream = None
 events = queue.Queue()
 
-# 录音时屏幕底部中间的小提示框（不抢焦点、不进任务栏）
+# ---------------- 底部提示框：单个实例，DPI 感知，Windows 原生圆角 ----------------
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
-root = ctk.CTk()          # CTk 是 tk.Tk 的子类，原来的 Tk 代码照常能用
+root = ctk.CTk()
 root.withdraw()
 
+LW, LH = 280, 72                       # 逻辑尺寸，两端半圆的面包胶囊
+S = float(root.winfo_fpixels("1i")) / 96.0
+if S <= 0:
+    S = 1.0
+W, H = int(round(LW * S)), int(round(LH * S))
+
+BAR_COUNT = 44
+PAD_L = 30.0                            # 左右内边距，避开半圆端头
+BAR_STEP = (LW - 2 * PAD_L) / BAR_COUNT
+CY_STATUS, CY_WAVE = 24.0, 50.0
+BG = "#1f2026"
+WAVE_REC = "#ff6b6b"
+
+
+def px(v):
+    return int(round(float(v) * S))
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+
+def _work_area():
+    rc = _RECT()
+    if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):
+        return rc.left, rc.top, rc.right, rc.bottom
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+_wa = _work_area()
+_x = _wa[0] + (_wa[2] - _wa[0] - W) // 2
+_y = _wa[3] - px(24) - H
 overlay = tk.Toplevel(root)
 overlay.overrideredirect(True)
 overlay.attributes("-topmost", True)
-W, H = 250, 64
-_x = (root.winfo_screenwidth() - W) // 2
-_y = root.winfo_screenheight() - 150
+overlay.attributes("-alpha", 0.0)
 overlay.geometry(f"{W}x{H}+{_x}+{_y}")
-canvas = tk.Canvas(overlay, width=W, height=H, bg="#202020", highlightthickness=0)
-canvas.pack()
-status_label = canvas.create_text(W // 2, 13, text="● 录音中…", fill="#ff5c5c",
-                                  font=("Microsoft YaHei", 10))
+canvas = tk.Canvas(overlay, width=W, height=H, bg=BG, highlightthickness=0, bd=0)
+canvas.pack(fill="both", expand=True)
+
+halo = canvas.create_oval(0, 0, 0, 0, fill="#5a1f22", outline="")
+dot = canvas.create_oval(0, 0, 0, 0, fill="#ff4d4f", outline="")
+# Tk 在点距感知进程里会自动按 DPI 放大点数字号，这里保持逻辑字号
+FONT_MAIN = ("Microsoft YaHei UI", 10, "bold")
+FONT_SMALL = ("Segoe UI", 9)
+main_text = canvas.create_text(0, px(CY_STATUS), text="正在录音", anchor="w",
+                               font=FONT_MAIN, fill="#f2f3f5")
+time_text = canvas.create_text(0, px(CY_STATUS), text="0:00", anchor="w",
+                               font=FONT_SMALL, fill="#8b909a")
 bars = []
-for i in range(13):
-    x = 18 + i * 17
-    bars.append(canvas.create_rectangle(x, 44, x + 8, 46, fill="#4ade80", outline=""))
+for i in range(BAR_COUNT):
+    bx = px(PAD_L + (i + 0.5) * BAR_STEP)
+    bars.append(canvas.create_line(bx, px(CY_WAVE), bx, px(CY_WAVE),
+                                   fill=WAVE_REC, width=max(1, px(2.5)),
+                                   capstyle=tk.ROUND))
+
+overlay_state = "idle"
+overlay_visible = False
+ani_running = False
+level_smooth = 0.0
+wave_vals = [0.0] * BAR_COUNT           # 右进左出，44 个时间点
+bar_heights = [3.0] * BAR_COUNT
+settle_t0 = 0.0
+dot_cx, dot_cy = px(34), px(CY_STATUS)
+rec_start = time.monotonic()
+last_duration_s = 0.0
+ui_token = 0
+fade_token = 0
+hide_token = 0
+
+# 64 位句柄必须声明参数类型，否则 ctypes 默认 c_int 会截断
+_LONG_PTR = ctypes.c_ssize_t
+_U = ctypes.windll.user32
+_G = ctypes.windll.gdi32
+_U.GetParent.argtypes = [wintypes.HWND]
+_U.GetParent.restype = _LONG_PTR   # 不要返回 None，未创建窗口时是 0
+_U.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+_U.GetWindowLongPtrW.restype = _LONG_PTR
+_U.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, _LONG_PTR]
+_U.SetWindowLongPtrW.restype = _LONG_PTR
+_U.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+_U.SetWindowRgn.restype = ctypes.c_int
+_G.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+_G.CreateRoundRectRgn.restype = wintypes.HRGN
+_U.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_ulong,
+                           ctypes.c_void_p]
 
 
-def set_overlay(text, text_color, bar_color):
-    """切换提示小窗的状态。只在主 Tk 线程里调用。"""
-    canvas.itemconfig(status_label, text=text, fill=text_color)
-    for bar in bars:
-        canvas.itemconfig(bar, fill=bar_color)
-    overlay.deiconify()
+def _top_hwnd():
+    child = int(overlay.winfo_id() or 0)
+    return int(_U.GetParent(child) or 0) or child
 
-# 关键：让提示窗口不抢走输入框的键盘焦点
-try:
-    import ctypes
-    hwnd = int(overlay.winfo_id())
-    user32 = ctypes.windll.user32
-    GWL_EXSTYLE = -20
-    WS_EX_NOACTIVATE = 0x08000000
-    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
-                             user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE)
-except Exception:
-    pass
+
+# 真正的顶层句柄：Tk 的 winfo_id() 可能只是子窗口
+def apply_overlay_style(report=False):
+    try:
+        hwnd = _top_hwnd()
+        GWL_EXSTYLE = -20
+        style = _U.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        _U.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                             style | 0x08000000 | 0x00000080 | 0x00000020)
+        if report:
+            log("overlay_style hwnd_set scale=%.3f" % S)
+    except Exception as e:
+        if report:
+            log("overlay_style_error %s" % type(e).__name__)
+
+
+_capsule_logged = [False]
+
+
+def apply_capsule_region():
+    """两端完整半圆（体育场形）；每次 deiconify 之后都要再设一次。"""
+    try:
+        hrgn = _G.CreateRoundRectRgn(0, 0, W + 1, H + 1, H, H)
+        if hrgn:
+            hwnd = _top_hwnd()
+            ok = _U.SetWindowRgn(hwnd, hrgn, True)  # 成功后由系统接管 hrgn
+            if not _capsule_logged[0]:
+                log("capsule_region hwnd=%d ok=%s" % (hwnd, bool(ok)))
+                _capsule_logged[0] = True
+    except Exception as e:
+        if not _capsule_logged[0]:
+            log("capsule_region_error %s" % type(e).__name__)
+            _capsule_logged[0] = True
+
+
+apply_overlay_style(True)
 overlay.withdraw()
+
+
+def _fade(target, steps=8, delay=0.019):
+    global fade_token
+    fade_token += 1
+    token = fade_token
+    try:
+        start = float(overlay.attributes("-alpha"))
+    except Exception:
+        start = 0.0
+
+    def step(i):
+        if token != fade_token:
+            return
+        try:
+            overlay.attributes("-alpha", start + (target - start) * (i + 1) / steps)
+        except Exception:
+            pass
+        if i + 1 < steps:
+            overlay.after(int(delay * 1000), lambda: step(i + 1))
+
+    step(0)
+
+
+def show_overlay():
+    global overlay_visible, ani_running, hide_token
+    hide_token += 1                   # 作废上一种状态遗留的定时淡出
+    if not overlay_visible:
+        overlay_visible = True
+        overlay.deiconify()
+        apply_overlay_style()
+        apply_capsule_region()
+        _fade(1.0)
+        if not ani_running:
+            ani_running = True
+            animate()
+
+
+def hide_overlay(delay_ms=0, fast=False):
+    """fast=True：粘贴上屏那一刻立刻收起，不做 1.5/2 秒停留。"""
+    global overlay_visible, hide_token
+    hide_token += 1
+    token = hide_token
+
+    def do_hide():
+        global overlay_visible
+        if token != hide_token:
+            return
+        overlay_visible = False            # 动画循环下一帧就停
+        _fade(0.0, steps=2 if fast else 8, delay=0.01 if fast else 0.019)
+
+        def finish():
+            if token == hide_token:
+                try:
+                    overlay.withdraw()
+                except Exception:
+                    pass
+
+        overlay.after(35 if fast else 170, finish)
+
+    if delay_ms:
+        overlay.after(delay_ms, do_hide)
+    else:
+        do_hide()
+
+
+def _draw_dot(color, halo_color, breathing):
+    """状态点固定 8 逻辑像素；光晕 8~14 循环缩放，结束态不呼吸。"""
+    if breathing:
+        phase = 0.5 + 0.5 * math.sin(time.monotonic() * 2 * math.pi / 1.1)
+        outer = 8 + 6 * phase
+    else:
+        outer = 10
+    r = outer * S / 2
+    canvas.coords(halo, dot_cx - r, dot_cy - r, dot_cx + r, dot_cy + r)
+    canvas.itemconfig(halo, fill=halo_color)
+    canvas.itemconfig(dot, fill=color)
+
+
+def fmt_time(sec):
+    sec = max(0, int(sec))
+    return "%d:%02d" % (sec // 60, sec % 60)
+
+
+def _layout_status():
+    """状态点 + 主文字 + 计时整体居中，内容离两端半圆至少 30 逻辑像素。"""
+    global dot_cx, dot_cy
+    mb, tb = canvas.bbox(main_text), canvas.bbox(time_text)
+    mw = (mb[2] - mb[0]) if mb else 0
+    tw = (tb[2] - tb[0]) if tb else 0
+    gap, d = px(8), px(8)
+    total = d + gap + mw + (gap + tw if tw else 0)
+    left = max(px(30), (W - total) / 2)
+    dot_cx, dot_cy = left + d / 2, px(CY_STATUS)
+    canvas.coords(dot, dot_cx - d / 2, dot_cy - d / 2,
+                  dot_cx + d / 2, dot_cy + d / 2)
+    mx = left + d + gap
+    canvas.coords(main_text, mx, dot_cy)
+    canvas.coords(time_text, mx + mw + gap, dot_cy)
+
+
+def set_state(state, reason=""):
+    """只在主 Tk 线程里调用；保持同一个窗口实例。"""
+    global overlay_state, ui_token, settle_t0
+    ui_token += 1
+    overlay_state = state
+    styles = {
+        "recording": ("#ff4d4f", "#5a1f22", "正在录音", "0:00", WAVE_REC),
+        "recognizing": ("#fbbf24", "#4a3510", "正在识别",
+                        fmt_time(last_duration_s), "#fbbf24"),
+        "unclear": ("#fbbf24", "#4a3510", "没听清", "", "#3a3d45"),
+        "error": ("#ff4d4f", "#5a1f22", "识别失败", reason or "连接失败",
+                  "#3a3d45"),
+    }
+    dot_color, halo_color, label, sub, wave_color = styles[state]
+    canvas.itemconfig(dot, fill=dot_color)
+    canvas.itemconfig(halo, fill=halo_color)
+    canvas.itemconfig(main_text, text=label, fill="#f2f3f5")
+    canvas.itemconfig(time_text, text=sub, fill="#8b909a")
+    for bar in bars:
+        canvas.itemconfig(bar, fill=wave_color)
+    if state in ("unclear", "error"):
+        settle_t0 = time.monotonic()
+    _layout_status()
+    show_overlay()
+    auto_hide = {"unclear": 1500, "error": 2000}.get(state)
+    if not PREVIEW and auto_hide:
+        hide_overlay(auto_hide)
+
+
+def busy_hint():
+    """处理中再按热键：短暂提示约 1 秒，然后恢复。"""
+    global ui_token
+    if overlay_state != "recognizing":
+        return
+    token = ui_token + 1
+    ui_token = token
+    canvas.itemconfig(main_text, text="还在识别上一段…")
+
+    def restore():
+        if token == ui_token and overlay_state == "recognizing":
+            canvas.itemconfig(main_text, text="正在识别")
+
+    overlay.after(1000, restore)
 
 
 def audio_cb(indata, frames, time_info, status):
@@ -164,20 +696,110 @@ def audio_cb(indata, frames, time_info, status):
         level = float(np.sqrt((arr * arr).mean())) if arr.size else 0.0
 
 
+# 声卡开关很慢，放到单独线程；主线程只更新提示框和播提示音
+mic_cmds = queue.Queue()
+mic_done = threading.Event()
+actual_sr = sr
+
+
+def mic_worker():
+    global stream, actual_sr
+    while True:
+        cmd = mic_cmds.get()
+        if cmd[0] == "quit":
+            return
+        if cmd[0] == "start":
+            t0 = time.perf_counter()
+            try:
+                stream = sd.InputStream(samplerate=16000, channels=1,
+                                        dtype="int16", callback=audio_cb)
+                stream.start()
+                mode = "16k"
+            except Exception:
+                try:
+                    stream = sd.InputStream(channels=1, dtype="int16", callback=audio_cb)
+                    stream.start()
+                    mode = "default"
+                except Exception as e:
+                    log("mic_open_error %s" % type(e).__name__)
+                    continue
+            actual_sr = int(stream.samplerate)
+            log("mic_open mode=%s sr=%d ms=%d" % (
+                mode, actual_sr, int((time.perf_counter() - t0) * 1000)))
+        elif cmd[0] == "stop":
+            t0 = time.perf_counter()
+            try:
+                if stream is not None:
+                    stream.stop()
+                    stream.close()
+            except Exception as e:
+                log("mic_close_error %s" % type(e).__name__)
+            finally:
+                stream = None
+                log("mic_close ms=%d" % int((time.perf_counter() - t0) * 1000))
+                cmd[1].set()
+
+
+def _mix(c1, c2, t):
+    """颜色插值：t=0 -> c1，t=1 -> c2。"""
+    t = max(0.0, min(1.0, t))
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(int(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def _set_bar(i, h_logical):
+    x = px(PAD_L + (i + 0.5) * BAR_STEP)
+    half = h_logical * S / 2
+    canvas.coords(bars[i], x, px(CY_WAVE) - half, x, px(CY_WAVE) + half)
+
+
 def animate():
-    """小窗口里的波形：录音时跟音量，处理中时慢速呼吸，不出现空档。"""
-    if recording:
+    """约 33ms 一帧：录音滚动音量，识别流动正弦，结束态收成灰点。"""
+    global ani_running, level_smooth, wave_vals, bar_heights
+    if not overlay_visible:
+        ani_running = False
+        return
+    now = time.monotonic()
+    if overlay_state == "recording":
+        _draw_dot("#ff4d4f", "#5a1f22", True)
+        canvas.itemconfig(time_text, text=fmt_time(now - rec_start))
+        _layout_status()
+        if PREVIEW:
+            # 多段起伏，避免整条波浪中间胖胖的单一大鼓包
+            env = 0.5 + 0.5 * math.sin(now * 2 * math.pi / 0.42)
+            detail = 0.5 + 0.5 * math.sin(now * 2 * math.pi / 0.29 + 1.2)
+            target = min(1.0, 0.22 + 0.62 * env + 0.16 * detail)
+        else:
+            target = min(1.0, math.sqrt(level / 2200.0))  # 小声也有起伏
+        level_smooth += (target - level_smooth) * (0.55 if target > level_smooth else 0.12)
+        wave_vals.pop(0)
+        wave_vals.append(level_smooth)
+        for i, v in enumerate(wave_vals):
+            h = 3.0 + v * 24.0   # 最高 27px：y=50 上下各 13.5px，不碰文字和胶囊底
+            bar_heights[i] = h
+            _set_bar(i, h)
+            col = WAVE_REC if i >= 6 else _mix(BG, WAVE_REC, (i + 1) / 7.0)
+            canvas.itemconfig(bars[i], fill=col)
+    elif overlay_state == "recognizing":
+        _draw_dot("#fbbf24", "#4a3510", True)
+        _layout_status()
         for i, bar in enumerate(bars):
-            v = min(26.0, level / 1200.0 * 26.0)
-            h = 4.0 + v * (0.35 + 0.65 * abs(math.sin(time.time() * 8 + i * 0.8)))
-            x = 18 + i * 17
-            canvas.coords(bar, x, 46 - h / 2, x + 8, 46 + h / 2)
-    elif busy:
+            h = 4.0 + 12.0 * (0.5 + 0.5 * math.sin(now * 5.0 - i * 0.35))
+            bar_heights[i] = h
+            _set_bar(i, h)
+            canvas.itemconfig(bar, fill="#fbbf24")
+    else:
+        is_err = overlay_state == "error"
+        _draw_dot("#ff4d4f" if is_err else "#fbbf24",
+                  "#5a1f22" if is_err else "#4a3510", False)
+        p = min(1.0, (now - settle_t0) / 0.2)
         for i, bar in enumerate(bars):
-            h = 6.0 + 12.0 * abs(math.sin(time.time() * 4 + i * 0.55))
-            x = 18 + i * 17
-            canvas.coords(bar, x, 46 - h / 2, x + 8, 46 + h / 2)
-    overlay.after(60, animate)
+            h = 3.0 + (bar_heights[i] - 3.0) * (1.0 - p)
+            bar_heights[i] = h
+            _set_bar(i, h)
+            canvas.itemconfig(bar, fill="#3a3d45")
+    overlay.after(33, animate)
 
 
 # 允许插入的标点。原文字一个不动，只收模型新加的这些符号。
@@ -220,7 +842,7 @@ def add_punctuation(text):
     if not _needs_punctuation(text):
         return text
     try:
-        resp = client.chat.completions.create(
+        resp = client.with_options(timeout=6).chat.completions.create(
             model=PUNCT_MODEL,
             messages=[
                 {"role": "system", "content":
@@ -233,7 +855,7 @@ def add_punctuation(text):
         out = (resp.choices[0].message.content or "").strip().strip('"“”‘’「」『』`*\'')
         return _punctuation_only(text, out)
     except Exception as e:
-        print("补标点失败，已保留原文:", e)
+        log("punct_error %s" % type(e).__name__)
         return text
 
 
@@ -242,71 +864,130 @@ def save_wav():
     with wave.open(path, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
-        wf.setframerate(sr)
+        wf.setframerate(actual_sr)
         wf.writeframes(b"".join(chunks))
     return path
 
 
+def _error_reason(exc):
+    return "网络超时" if "timeout" in type(exc).__name__.lower() else "连接失败"
+
+
+def _send_ctrl_v():
+    """ctypes 直接发按键，绕开 pyautogui 的默认停顿和 hotkey 间隔。"""
+    u = ctypes.windll.user32
+    u.keybd_event(0x11, 0, 0, 0)        # Ctrl down
+    u.keybd_event(0x56, 0, 0, 0)        # V down
+    time.sleep(0.008)
+    u.keybd_event(0x56, 0, 0x0002, 0)   # V up
+    u.keybd_event(0x11, 0, 0x0002, 0)   # Ctrl up
+
+
+def _restore_clipboard(old):
+    try:
+        if old:
+            pyperclip.copy(old)
+    except Exception:
+        pass
+
+
 def transcribe_and_paste():
-    """后台线程：上传 -> 识别 -> 粘贴。完成后通知主线程收起提示窗。"""
+    """后台线程：上传 -> 识别 -> 粘贴；只记耗时和字节数，不记文字。"""
     global busy
+    mic_done.wait(3)          # 等声卡线程把最后几帧收完
     path = save_wav()
-    ok = False          # False=失败，None=没识别到文字，True=成功
+    outcome = None            # "empty" / "pasted" / ("error", reason)
+    reason = ""
     try:
         with open(path, "rb") as f:
-            resp = client.audio.transcriptions.create(
-                file=("audio.wav", f.read()),
-                model=MODEL,
-                response_format="json",
-                temperature=0,
-            )
+            payload = f.read()
+        log("upload bytes=%d" % len(payload))
+        t0 = time.perf_counter()
+        resp = client.audio.transcriptions.create(
+            file=("audio.wav", payload),
+            model=MODEL,
+            prompt=WHISPER_PROMPT,
+            response_format="json",
+            temperature=0,
+        )
+        log("whisper ms=%d" % int((time.perf_counter() - t0) * 1000))
         text = (resp.text or "").strip()
-        if not text:
-            ok = None
+        t2 = time.perf_counter()          # 从拿到文字开始计粘贴耗时
+        # 静音时 Whisper 偶尔把 prompt 原样吐回来，当成没识别到
+        if (not text) or text == WHISPER_PROMPT or WHISPER_PROMPT in text:
+            outcome = "empty"
         else:
-            text = add_punctuation(text)
-            insert_transcript(text)   # 先存历史，粘贴失败也不丢
+            if _needs_punctuation(text):  # 兜底逻辑不变：长句标点太少才补
+                t1 = time.perf_counter()
+                text = add_punctuation(text)
+                log("punct ms=%d" % int((time.perf_counter() - t1) * 1000))
+            else:
+                log("punct=skipped")
+            insert_transcript(text)       # 先存历史，粘贴失败也不丢
             old = pyperclip.paste()
             pyperclip.copy(text)
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.6)
-            if old:
-                pyperclip.copy(old)
-            print("已输入:", text)
-            ok = True
+            _send_ctrl_v()
+            log("paste ms=%d" % int((time.perf_counter() - t2) * 1000))
+            timer = threading.Timer(0.5, _restore_clipboard, args=(old,))
+            timer.daemon = True
+            timer.start()
+            busy = False                  # 发出 Ctrl+V 就放行下一次热键
+            events.put("pasted")          # 主线程立刻收起提示框，不显示已输入
+            outcome = "pasted"
     except Exception as e:
-        print("识别失败:", e)
+        reason = _error_reason(e)
+        log("transcribe_error %s" % type(e).__name__)
+        outcome = ("error", reason)
     finally:
         busy = False
+        if outcome is None:
+            outcome = ("error", reason or "连接失败")
+        if outcome != "pasted":
+            events.put(outcome)
         try:
             os.remove(path)
         except OSError:
             pass
-        events.put("empty" if ok is None else ("done" if ok else "error"))
+
+
+# 旧的 winsound-only 播放函数已由上面的常驻输出流版本取代。
+
+def _warmup():
+    """按下热键就预热 TLS：同一个 client 发一个轻量请求，松开前连好。"""
+    t0 = time.perf_counter()
+    try:
+        client.models.list()
+        log("warmup ms=%d" % int((time.perf_counter() - t0) * 1000))
+    except Exception as e:
+        log("warmup_error %s" % type(e).__name__)
 
 
 def toggle():
-    """按一次开始录，再按一次结束并识别。"""
-    global recording, stream, busy
+    """按一次开始录，再按一次结束并识别；主线程只做即时反馈。"""
+    global recording, busy, level, level_smooth, rec_start, last_duration_s
     if busy:
+        log("hotkey busy")
+        busy_hint()
         return
     if not recording:
+        log("hotkey start")
+        play_start_sound()          # 必须在打开麦克风之前
         chunks.clear()
         level = 0.0
+        level_smooth = 0.0
         recording = True
-        stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16", callback=audio_cb)
-        stream.start()
-        set_overlay("● 录音中…", "#ff5c5c", "#4ade80")
-        print("开始录音…")
+        rec_start = time.monotonic()
+        set_state("recording")
+        mic_cmds.put(("start",))    # 声卡开关交给后台线程
+        threading.Thread(target=_warmup, daemon=True).start()
     else:
+        log("hotkey stop")
         recording = False
-        if stream is not None:
-            stream.stop()
-            stream.close()
-            stream = None
-        # 录音一停就切成处理中，小窗一直留着直到文字真正粘进去
-        set_overlay("● 处理中…", "#fbbf24", "#fbbf24")
-        print("录音结束，正在识别…")
+        last_duration_s = time.monotonic() - rec_start
+        log("record sec=%.2f" % last_duration_s)
+        mic_done.clear()
+        mic_cmds.put(("stop", mic_done))
+        set_state("recognizing")
         if not chunks:
             events.put("empty")
             return
@@ -320,17 +1001,15 @@ def poll_events():
         ev = events.get()
         if ev == "history":
             open_history()
-        elif ev == "done":
-            overlay.withdraw()
-        elif ev == "error":
-            canvas.itemconfig(status_label, text="● 识别失败", fill="#ff5c5c")
-            root.after(1500, overlay.withdraw)
+        elif ev == "pasted":
+            hide_overlay(fast=True)   # 文字已上屏：立刻收起，不停留
         elif ev == "empty":
-            canvas.itemconfig(status_label, text="● 没听清", fill="#fbbf24")
-            root.after(1500, overlay.withdraw)
-        else:
+            set_state("unclear")
+        elif isinstance(ev, tuple) and ev[0] == "error":
+            set_state("error", ev[1])
+        elif ev == 1:
             toggle()
-    root.after(40, poll_events)
+    root.after(20, poll_events)
 
 
 # ---------------- 历史查看窗口 ----------------
@@ -465,14 +1144,64 @@ def setup_tray():
     return icon
 
 
-listener = keyboard.GlobalHotKeys({
-    HOTKEY: lambda: events.put(1),
-    HISTORY_HOTKEY: lambda: events.put("history"),
-})
-threading.Thread(target=listener.run, daemon=True).start()
+def run_preview():
+    """不录音、不调 API，四个状态依次截图供验收。"""
+    from PIL import ImageGrab
 
-init_db()
-setup_tray()
-animate()
-poll_events()
-root.mainloop()
+    preview_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "voice_typer_work", "preview")
+    os.makedirs(preview_dir, exist_ok=True)
+    states = [("recording", ""), ("recognizing", ""),
+              ("unclear", ""), ("error", "网络超时")]
+    names = ["01_recording.png", "02_recognizing.png",
+             "04_unclear.png", "05_error.png"]
+    idx = [0]
+
+    def capture(state, name):
+        bbox = (_x - px(20), _y - px(20), _x + W + px(20), _y + H + px(20))
+        try:
+            ImageGrab.grab(bbox=bbox).save(os.path.join(preview_dir, name))
+            log("preview saved state=%s" % state)
+        except Exception as e:
+            log("preview_error %s" % type(e).__name__)
+
+    def step():
+        global rec_start, last_duration_s
+        i = idx[0]
+        if i >= len(states):
+            hide_overlay()
+            root.after(400, root.quit)
+            return
+        state, reason = states[i]
+        if state == "recording":
+            rec_start = time.monotonic() - 7
+            wave_vals[:] = [0.0] * BAR_COUNT   # 从矮点开始铺满
+        if state == "recognizing":
+            last_duration_s = 7
+        set_state(state, reason)
+        dwell = 2700 if state == "recording" else 1600
+        root.after(dwell - 450, lambda: capture(state, names[i]))
+        idx[0] += 1
+        root.after(dwell, step)
+
+    root.after(250, step)
+
+
+if PREVIEW:
+    log("preview start scale=%.3f screen=%dx%d" % (S, root.winfo_screenwidth(),
+                                                   root.winfo_screenheight()))
+    run_preview()
+    root.mainloop()
+else:
+    _load_start_sound()
+    _open_output()
+    threading.Thread(target=mic_worker, daemon=True).start()
+    listener = keyboard.GlobalHotKeys({
+        HOTKEY: lambda: events.put(1),
+        HISTORY_HOTKEY: lambda: events.put("history"),
+    })
+    threading.Thread(target=listener.run, daemon=True).start()
+    init_db()
+    setup_tray()
+    poll_events()
+    root.mainloop()

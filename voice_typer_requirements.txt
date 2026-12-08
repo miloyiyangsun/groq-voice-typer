@@ -1,10 +1,9 @@
-pynput
-sounddevice
 numpy
-groq
+sounddevice
 pyautogui
 pyperclip
 customtkinter
+groq
+pynput
 pystray
 pillow
-pyinstaller
