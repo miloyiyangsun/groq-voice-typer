@@ -14,13 +14,16 @@ if sys.platform != "darwin":
 
 PREVIEW = "--preview-overlay" in sys.argv
 SELF_TEST = "--self-test" in sys.argv
+TEST_FILE = ""
+if "--test-file" in sys.argv:
+    _i = sys.argv.index("--test-file")
+    TEST_FILE = sys.argv[_i + 1] if _i + 1 < len(sys.argv) else ""
 
 # ---------------- 配置：热键在这里改 ----------------
 TAP_KEY = "alt_r"                    # 单独轻按右 Option：开始/结束录音
 TAP_MAX_HOLD = 0.4                   # 按下到松开不超过 0.4 秒才算轻按
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"    # 打开历史窗口（Control+Option+H）
 MODEL = "whisper-large-v3"
-WHISPER_PROMPT = "以下是普通话的句子，请使用中文标点符号。"
 PUNCT_MODEL = "qwen/qwen3.8-27b"
 HISTORY_DAYS = 15
 # --------------------------------------------------
@@ -63,6 +66,8 @@ _LOG_LOCK = threading.Lock()
 
 def log(msg):
     """只写时间和数字，绝不写识别文字或 API key。"""
+    if TEST_FILE:
+        return   # --test-file 的每一步只打印到控制台，不进 run.log
     try:
         line = (time.strftime("%Y-%m-%d %H:%M:%S")
                 + ".%03d | " % (int(time.time() * 1000) % 1000) + str(msg) + "\n")
@@ -190,7 +195,7 @@ if not SELF_TEST:
 
 # 单实例：flock 锁文件，重复启动直接退出；预览模式跳过
 _LOCK_FD = None
-if not PREVIEW:
+if not (PREVIEW or TEST_FILE):
     try:
         _LOCK_FD = open(LOCK_PATH, "a+")
         fcntl.flock(_LOCK_FD, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -198,7 +203,7 @@ if not PREVIEW:
         print("语音输入已经在运行")
         sys.exit(0)
 
-API_KEY = "" if PREVIEW else load_api_key()
+API_KEY = "" if PREVIEW else load_api_key(allow_prompt=not TEST_FILE)
 if not PREVIEW and not API_KEY:
     print("没有填写 API key，已退出。")
     sys.exit(0)
@@ -768,7 +773,37 @@ def _needs_punctuation(text):
     if len(text) < 12:
         return False
     marks = sum(1 for ch in text if ch in _PUNCT_CHARS)
-    return marks < max(1, len(text) // 40)
+    if marks < max(1, len(text) // 40):
+        return True
+    # 空白不算标点也不打断计数；出现连续 >=25 个非标点字符时也要补
+    run = 0
+    for ch in text:
+        if ch in _PUNCT_CHARS:
+            run = 0
+        elif ch.isspace():
+            continue
+        else:
+            run += 1
+            if run >= 25:
+                return True
+    return False
+
+
+def _to_fullwidth_punct(text):
+    """中文语境里的半角 , ? ! : ; ( ) 转全角；英文/数字之间和句号 . 不动。"""
+    table = {",": "，", "?": "？", "!": "！", ":": "：", ";": "；",
+             "(": "（", ")": "）"}
+
+    def is_cjk(ch):
+        return bool(ch) and "一" <= ch <= "鿿"
+
+    out = list(text)
+    for i, ch in enumerate(out):
+        if ch not in table:
+            continue
+        if is_cjk(text[i - 1] if i > 0 else "") or is_cjk(text[i + 1] if i + 1 < len(text) else ""):
+            out[i] = table[ch]
+    return "".join(out)
 
 
 def add_punctuation(text):
@@ -847,15 +882,13 @@ def transcribe_and_paste():
         resp = client.audio.transcriptions.create(
             file=("audio.wav", payload),
             model=MODEL,
-            prompt=WHISPER_PROMPT,
             response_format="json",
             temperature=0,
         )
         log("whisper ms=%d" % int((time.perf_counter() - t0) * 1000))
         text = (resp.text or "").strip()
         t2 = time.perf_counter()          # 从拿到文字开始计粘贴耗时
-        # 静音时 Whisper 偶尔把 prompt 原样吐回来，当成没识别到
-        if (not text) or text == WHISPER_PROMPT or WHISPER_PROMPT in text:
+        if not text:                      # 只有空结果才算没听清
             outcome = "empty"
         else:
             if _needs_punctuation(text):  # 兜底逻辑不变：长句标点太少才补
@@ -864,6 +897,7 @@ def transcribe_and_paste():
                 log("punct ms=%d" % int((time.perf_counter() - t1) * 1000))
             else:
                 log("punct=skipped")
+            text = _to_fullwidth_punct(text)
             insert_transcript(text)       # 先存历史，粘贴失败也不丢
             old = ""
             try:
@@ -893,6 +927,48 @@ def transcribe_and_paste():
             os.remove(path)
         except OSError:
             pass
+
+
+def test_file_mode(path):
+    """--test-file：WAV -> Whisper -> qwen 补标点 -> 全角标点；只打印控制台，不粘贴、不碰剪贴板、不写历史。"""
+    if not os.path.isfile(path):
+        print("test-file: 文件不存在: %s" % path)
+        return 1
+    with open(path, "rb") as f:
+        payload = f.read()
+    print("test-file: %s bytes=%d" % (os.path.basename(path), len(payload)))
+    if client is None or not API_KEY:
+        print("test-file: 没有可用的 API key")
+        return 1
+    t0 = time.perf_counter()
+    try:
+        resp = client.audio.transcriptions.create(
+            file=("audio.wav", payload),
+            model=MODEL,
+            response_format="json",
+            temperature=0,
+        )
+    except Exception as e:
+        print("whisper_error %s" % type(e).__name__)
+        return 1
+    raw = (resp.text or "").strip()
+    print("whisper ms=%d" % int((time.perf_counter() - t0) * 1000))
+    print("WHISPER: %s" % raw)
+    if not raw:
+        print("RESULT: (empty)")
+        return 0
+    if _needs_punctuation(raw):
+        t1 = time.perf_counter()
+        punct = add_punctuation(raw)
+        print("punct ms=%d" % int((time.perf_counter() - t1) * 1000))
+    else:
+        punct = raw
+        print("punct=skipped")
+    print("PUNCT: %s" % punct)
+    final = _to_fullwidth_punct(punct)
+    print("FULLWIDTH: %s" % final)
+    print("FINAL: %s" % final)
+    return 0
 
 
 def _warmup():
@@ -1160,7 +1236,9 @@ def run_preview():
     root.after(250, step)
 
 
-if PREVIEW:
+if TEST_FILE:
+    sys.exit(test_file_mode(TEST_FILE))
+elif PREVIEW:
     log("preview start screen=%dx%d" % (root.winfo_screenwidth(),
                                         root.winfo_screenheight()))
     run_preview()
