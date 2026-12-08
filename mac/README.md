@@ -46,5 +46,5 @@
 
 - 没有托盘菜单，退出只能走历史窗口的“退出程序”。
 - 未签名、未公证，首次打开需要手动放行；每次更新包都要重新放行。
-- 只在 Apple Silicon（GitHub Actions 的 macos-14 runner）上打包测试，Intel Mac 未验证。
+- 只在 Apple Silicon（GitHub Actions 的 macos-latest 机器）上打包测试，Intel Mac 未验证。
 - 输入监控权限对某些输入法或全屏应用可能失效，需要在系统设置里重新勾选。
