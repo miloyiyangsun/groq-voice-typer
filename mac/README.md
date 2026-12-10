@@ -42,7 +42,7 @@
 - 不打包直接跑：在本目录运行 `bash run_from_source.sh`（需要本机 Python 3.10+）。这时麦克风等权限要给「终端」或你用的 Python，Dock 上会显示 Python 图标。
 - 自己打包：在本目录运行 `bash build_mac.sh`，产物在 `dist/语音输入.app`。
 - 一键打包并安装：在仓库根目录运行 `bash mac/install_app.sh`，会打包、装进「应用程序」、加图标并设置开机自启；改了代码后再运行一次即可更新。卸载用 `bash mac/install_app.sh --uninstall`。
-- 要改热键，编辑 `voice_typer_mac.py` 顶部的 `TAP_KEY`、`TAP_MAX_HOLD`、`HISTORY_HOTKEY` 常量。Windows 版用的是单独轻按右 Ctrl；Mac 键盘大多没有右 Control，所以这里用右 Option。
+- 要改热键，编辑 `voice_typer_mac.py` 顶部的 `TAP_KEY`、`TAP_MAX_HOLD`、`HISTORY_HOTKEY` 常量。Windows 版用的是单独轻按左 Ctrl，Mac 版用右 Option。
 
 ## 已知限制
 

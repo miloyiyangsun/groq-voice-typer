@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""单独轻按右 Ctrl 开始/结束录音 -> Groq Whisper -> 文字直接粘贴到当前输入框。
+"""单独轻按左 Ctrl 开始/结束录音 -> Groq Whisper -> 文字直接粘贴到当前输入框。
 
 每次识别的文字会存进本地 SQLite，保留 15 天，可点托盘图标查看/复制。
 
@@ -38,7 +38,7 @@ import pyperclip
 import tkinter as tk
 import customtkinter as ctk
 from groq import Groq
-from pynput import keyboard
+from pynput import keyboard, mouse
 
 # ---------------- 配置 ----------------
 # ---------------- 配置 ----------------
@@ -114,7 +114,7 @@ def get_api_key(allow_prompt=True):
 API_KEY = "" if PREVIEW else get_api_key(allow_prompt=not (SELF_TEST or TEST_FILE))
 MODEL = "whisper-large-v3"
 PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
-TAP_KEY = "ctrl_r"          # 单独轻按右 Ctrl：开始/结束录音
+TAP_KEY = "ctrl_l"          # 单独轻按左 Ctrl：开始/结束录音
 TAP_MAX_HOLD = 0.4          # 按下到松开不超过 0.4 秒、中间没按别的键才算轻按
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
@@ -1072,13 +1072,12 @@ def toggle():
         threading.Thread(target=transcribe_and_paste, daemon=True).start()
 
 
-# ---------------- 热键：右 Ctrl 轻按 ----------------
+# ---------------- 热键：左 Ctrl 轻按 ----------------
 _tap_candidate = None       # [按下时间, 期间没按过别的键]
 
 
 def _is_tap_key(key):
-    return (key == keyboard.Key.ctrl_r
-            or getattr(key, "name", None) == TAP_KEY)
+    return getattr(key, "name", None) == TAP_KEY
 
 
 def _on_tap_press(key):
@@ -1087,7 +1086,7 @@ def _on_tap_press(key):
         if _tap_candidate is None:     # 按住时的自动重复不重新计时
             _tap_candidate = [time.monotonic(), True]
         return
-    if _tap_candidate is not None:     # 右 Ctrl 和别的键一起按（比如 Ctrl+C）不算
+    if _tap_candidate is not None:     # Ctrl 和别的键一起按（比如 Ctrl+C）不算
         _tap_candidate[1] = False
 
 
@@ -1099,6 +1098,12 @@ def _on_tap_release(key):
         if valid and (time.monotonic() - t0) <= TAP_MAX_HOLD:
             events.put(1)
     elif _tap_candidate is not None:
+        _tap_candidate[1] = False
+
+
+def _on_tap_mouse(*args):
+    """Ctrl+鼠标点击 / Ctrl+滚轮（多选、缩放）时不算轻按。"""
+    if _tap_candidate is not None:
         _tap_candidate[1] = False
 
 
@@ -1307,6 +1312,8 @@ else:
     threading.Thread(target=mic_worker, daemon=True).start()
     tap_listener = keyboard.Listener(on_press=_on_tap_press, on_release=_on_tap_release)
     threading.Thread(target=tap_listener.run, daemon=True).start()
+    mouse_listener = mouse.Listener(on_click=_on_tap_mouse, on_scroll=_on_tap_mouse)
+    threading.Thread(target=mouse_listener.run, daemon=True).start()
     listener = keyboard.GlobalHotKeys({
         HISTORY_HOTKEY: lambda: events.put("history"),
     })
