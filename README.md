@@ -114,4 +114,4 @@ Mac 从源码运行和自己打包见 [mac/README.md](mac/README.md)。推送 `v
 
 ## 提示音来源与许可
 
-`assets/sounds/start.wav` 来自 [akx/Notifications](https://github.com/akx/Notifications) 的 `Sharp.wav`，许可为 **CC BY 3.0 或 CC0 1.0**（双许可），详见 `assets/sounds/LICENSE.txt`。
+`assets/sounds/start.wav` 由本仓库的 `assets/sounds/make_start_sound.py` 生成（柔和、短促的上行"嘀嗒"，不削顶），没有第三方素材，详见 `assets/sounds/LICENSE.txt`。
