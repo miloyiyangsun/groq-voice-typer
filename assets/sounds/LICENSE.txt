@@ -1,0 +1,8 @@
+提示音来源与许可
+================
+
+文件：start.wav（原始文件名 Sharp.wav）
+来源：https://github.com/akx/Notifications
+许可：CC BY 3.0 或 CC0 1.0（双许可，可任选其一使用）
+
+该音效由 akx/Notifications 项目提供，按其仓库声明的双重许可分发。

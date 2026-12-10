@@ -1,0 +1,7 @@
+numpy
+sounddevice
+pyperclip
+customtkinter
+groq
+pynput
+pillow
