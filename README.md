@@ -18,7 +18,7 @@
 2. 双击运行。程序没有签名，SmartScreen 拦截时点「更多信息 → 仍要运行」。
 3. 第一次打开会弹一个小框，粘贴 Groq key，点「保存并启动」。之后不会再问。
 4. 右下角托盘出现一个绿色麦克风图标，说明已经在后台待命（可能藏在托盘的「^」里）。
-5. 鼠标点进任意输入框，按 **Ctrl + Space** 开始说话，说完再按一次 **Ctrl + Space**。屏幕底部的提示条消失时，文字已经粘贴进去了。
+5. 鼠标点进任意输入框，**单独轻按一下右 Ctrl** 开始说话，说完再轻按一下。屏幕底部的提示条消失时，文字已经粘贴进去了。轻按是指按下后 0.4 秒内松开、中间没按别的键，所以平时用右 Ctrl + C 之类的组合键不会误触发。
 6. 按 **Ctrl + Alt + H**，或右键托盘图标选「查看历史」，打开历史记录。退出也在托盘图标的右键菜单里。
 
 开机自动启动：按 Win + R，输入 `shell:startup` 回车，把 exe 的快捷方式放进打开的文件夹。
@@ -32,13 +32,13 @@
 5. 鼠标点进任意输入框，**单独轻按一下右 Option** 开始说话，说完再轻按一下。文字会自动粘贴进去。
 6. 按 **Control + Option + H** 打开历史记录，历史窗口底部有「退出程序」。
 
-Mac 不用 Ctrl + Space，因为 Mac 默认用它切换输入法。更详细的说明和常见问题见 [mac/README.md](mac/README.md)。
+Mac 键盘大多没有右 Control，所以 Mac 版用右 Option。更详细的说明和常见问题见 [mac/README.md](mac/README.md)。
 
 ### 两个系统对照
 
 | | Windows | Mac |
 |---|---|---|
-| 开始 / 结束录音 | Ctrl + Space | 单独轻按右 Option |
+| 开始 / 结束录音 | 单独轻按右 Ctrl | 单独轻按右 Option |
 | 打开历史 | Ctrl + Alt + H，或托盘图标右键 →「查看历史」 | Control + Option + H |
 | 退出 | 托盘图标右键 →「退出」 | 历史窗口底部「退出程序」 |
 | Groq key 保存在 | `%APPDATA%\voice_typer\config.json` | `~/Library/Application Support/voice_typer/config.json` |
@@ -93,7 +93,7 @@ python voice_typer.py --test-file 你的录音.wav
 
 它会把 Whisper 原文、补标点和转全角后的结果打印在控制台，不粘贴、不碰剪贴板、不写历史。
 
-热键和模型常量在脚本顶部，可按自己的输入法习惯改。
+热键和模型常量在脚本顶部：`TAP_KEY` 是录音键（默认 `ctrl_r`，即右 Ctrl），`TAP_MAX_HOLD` 是轻按的最长时间，`HISTORY_HOTKEY` 是打开历史的组合键。
 
 自己打包：
 

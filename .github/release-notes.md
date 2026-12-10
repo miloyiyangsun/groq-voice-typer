@@ -12,7 +12,7 @@
 **Windows**
 1. 双击 `voice-typer-windows-x64.exe`。SmartScreen 拦截时点「更多信息 → 仍要运行」（程序没有签名）。
 2. 第一次打开会弹框，粘贴 Groq key，保存。
-3. 光标点进任意输入框，按 **Ctrl + Space** 开始说话，再按一次 **Ctrl + Space** 结束，文字自动粘贴进去。
+3. 光标点进任意输入框，**单独轻按一下右 Ctrl** 开始说话，再轻按一下结束，文字自动粘贴进去。
 
 **Mac**
 1. 解压 `voice-typer-mac-arm64.zip`，把 `语音输入.app` 拖进「应用程序」，第一次右键 →「打开」。

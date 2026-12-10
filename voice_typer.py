@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Ctrl+Space 开始/结束录音 -> Groq Whisper -> 文字直接粘贴到当前输入框。
+"""单独轻按右 Ctrl 开始/结束录音 -> Groq Whisper -> 文字直接粘贴到当前输入框。
 
 每次识别的文字会存进本地 SQLite，保留 15 天，可点托盘图标查看/复制。
 
@@ -114,7 +114,8 @@ def get_api_key(allow_prompt=True):
 API_KEY = "" if PREVIEW else get_api_key(allow_prompt=not (SELF_TEST or TEST_FILE))
 MODEL = "whisper-large-v3"
 PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
-HOTKEY = "<ctrl>+<space>"   # 若和输入法切换冲突，改成 "<ctrl>+<alt>+s"
+TAP_KEY = "ctrl_r"          # 单独轻按右 Ctrl：开始/结束录音
+TAP_MAX_HOLD = 0.4          # 按下到松开不超过 0.4 秒、中间没按别的键才算轻按
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
 # --------------------------------------
@@ -1071,6 +1072,36 @@ def toggle():
         threading.Thread(target=transcribe_and_paste, daemon=True).start()
 
 
+# ---------------- 热键：右 Ctrl 轻按 ----------------
+_tap_candidate = None       # [按下时间, 期间没按过别的键]
+
+
+def _is_tap_key(key):
+    return (key == keyboard.Key.ctrl_r
+            or getattr(key, "name", None) == TAP_KEY)
+
+
+def _on_tap_press(key):
+    global _tap_candidate
+    if _is_tap_key(key):
+        if _tap_candidate is None:     # 按住时的自动重复不重新计时
+            _tap_candidate = [time.monotonic(), True]
+        return
+    if _tap_candidate is not None:     # 右 Ctrl 和别的键一起按（比如 Ctrl+C）不算
+        _tap_candidate[1] = False
+
+
+def _on_tap_release(key):
+    global _tap_candidate
+    if _is_tap_key(key) and _tap_candidate is not None:
+        t0, valid = _tap_candidate
+        _tap_candidate = None
+        if valid and (time.monotonic() - t0) <= TAP_MAX_HOLD:
+            events.put(1)
+    elif _tap_candidate is not None:
+        _tap_candidate[1] = False
+
+
 def poll_events():
     """热键和后台线程的事件统一回到主 Tk 线程执行，避免线程不安全。"""
     while not events.empty():
@@ -1274,8 +1305,9 @@ else:
     _load_start_sound()
     _open_output()
     threading.Thread(target=mic_worker, daemon=True).start()
+    tap_listener = keyboard.Listener(on_press=_on_tap_press, on_release=_on_tap_release)
+    threading.Thread(target=tap_listener.run, daemon=True).start()
     listener = keyboard.GlobalHotKeys({
-        HOTKEY: lambda: events.put(1),
         HISTORY_HOTKEY: lambda: events.put("history"),
     })
     threading.Thread(target=listener.run, daemon=True).start()
