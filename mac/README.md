@@ -1,50 +1,51 @@
 # 语音输入（macOS / Apple Silicon）
 
-轻量语音输入：单独轻按右 Option 开始录音，再轻按一次结束；Groq Whisper 识别后自动粘贴到当前输入框。带 15 天本地历史、底部胶囊提示框和提示音。
+单独轻按一下右 Option 开始录音，再轻按一下结束；Groq Whisper 识别后自动粘贴到当前输入框。识别、补标点、转全角、15 天本地历史、底部胶囊提示条和提示音，都和 Windows 版完全一样，只是热键不同。
 
-## 下载与安装
+## 三分钟上手
 
-- 从 GitHub Releases 下载 `语音输入-mac-arm64.zip`（<https://github.com/miloyiyangsun/groq-voice-typer/releases>），解压得到 `语音输入.app`。
-- 或自己打包：在本目录运行 `bash build_mac.sh`，产物在 `dist/语音输入.app`。
-- 不打包直接跑：`bash run_from_source.sh`（需要本机 Python 3.10+）。
+1. **申请 Groq API key**：打开 <https://console.groq.com/keys>，注册登录后点 **Create API Key**，复制 `gsk_` 开头的 key。
+2. **下载**：到 [Releases 最新版](https://github.com/miloyiyangsun/groq-voice-typer/releases/latest) 下载 `voice-typer-mac-arm64.zip`，双击解压，把 `语音输入.app` 拖进「应用程序」文件夹。
+3. **第一次打开**：程序没有签名，直接双击会被 macOS 拦下。在访达的「应用程序」里**右键** `语音输入.app` →「打开」，弹窗里再点一次「打开」。（也可以在终端执行 `xattr -dr com.apple.quarantine /Applications/语音输入.app`，之后就能正常双击。）
+4. **粘贴 key**：弹出的小框里粘贴刚才的 key，点「保存并启动」。只需要做一次。
+5. **给三个权限**：打开「系统设置 → 隐私与安全性」，在下面三项里分别添加并打开 `语音输入`：
+   - **麦克风**：没有它录不到声音。
+   - **辅助功能**：没有它没法发送 Cmd + V，文字粘贴不进去。
+   - **输入监控**：没有它听不到右 Option，按了没反应。
 
-## 第一次打开未签名应用
+   通常第一次用到相应功能时 macOS 会自己弹窗询问，点允许即可；没弹窗就在系统设置里点「+」手动添加。**给完权限后退出程序再打开一次。**
+6. **开始用**：鼠标点进任意输入框，**单独轻按一下右 Option**（按下后 0.4 秒内松开，中间不要按别的键），听到提示音、屏幕底部出现提示条后开始说话；说完再轻按一下右 Option，文字会自动粘贴进去，提示条随即消失。
+7. **看历史 / 退出**：按 **Control + Option + H** 打开历史窗口，可以搜索、复制、删除最近 15 天的记录；窗口底部的「退出程序」用来退出。
 
-应用未签名、未公证，macOS 会提示“无法打开，因为来自身份不明的开发者”。二选一：
+程序运行时不显示 Dock 图标，也没有菜单栏图标，在后台安静待命。
 
-1. 在访达中右键 `语音输入.app` → “打开”，弹窗里再点一次“打开”；
-2. 在终端执行 `xattr -dr com.apple.quarantine 语音输入.app`，然后正常双击打开。
+## 常见问题
 
-## 第一次运行：粘贴 Groq key
-
-首次启动会弹出小输入框，粘贴你的 Groq API key（形如 `gsk_你的key`），点“保存并启动”。key 只保存在本机 `~/Library/Application Support/voice_typer/config.json`（权限 600）；也可以事先用环境变量 `GROQ_API_KEY` 提供。取消输入框则程序退出。
-
-运行日志在 `~/Library/Logs/voice_typer/run.log`，只记耗时和错误类型，不记识别文字和 key。历史在 `~/Library/Application Support/voice_typer/history.db`。
-
-## 必须给的三个权限
-
-在“系统设置 → 隐私与安全性”里逐项添加并打开：
-
-1. **麦克风**：允许 `语音输入` 使用麦克风（源码运行时需要给终端或 Python 相应权限）。否则录不到声音。
-2. **辅助功能**：添加 `语音输入.app` 并打开，程序才能发送 Cmd+V 把文字粘贴到当前输入框。
-3. **输入监控**：添加 `语音输入.app` 并打开，程序才能监听右 Option 轻按和 Ctrl+Option+H。
-
-改完权限后退出并重新打开应用。 macOS 通常在首次触发相应功能时弹出授权提示，也可以在系统设置里手动添加。
-
-## 用法
-
-- **单独轻按右 Option**（按下后 0.4 秒内松开，期间没按别的键）：开始 / 结束录音。按住或按着别的键不会触发。
-- **Control+Option+H**：打开历史窗口，可搜索、复制、删除最近 15 天的记录。
-- 历史窗口底部的“退出程序”按钮：退出。Mac 版没有托盘图标；打包后的 `.app` 运行时不显示 Dock 图标（源码运行仍会显示 Python 的 Dock 图标）。
-- 要改热键，编辑 `voice_typer_mac.py` 顶部的 `TAP_KEY`、`TAP_MAX_HOLD`、`HISTORY_HOTKEY` 常量。Ctrl+Space 在 Mac 上默认用于切换输入法，所以没有沿用 Windows 版的热键。
+- **按右 Option 没反应**：检查「输入监控」里 `语音输入` 是否打开；改完要退出重开。按住不放、或者和别的键一起按，都不会触发。
+- **提示条出来了，但字没有粘贴进去**：检查「辅助功能」里 `语音输入` 是否打开。识别出的文字也存在历史里，按 Control + Option + H 可以复制出来。
+- **录不到声音，总是提示没听清**：检查「麦克风」权限，以及「系统设置 → 声音 → 输入」选的是不是你正在用的麦克风。
+- **更新到新版本后突然失灵**：macOS 会把新包当成另一个程序。在麦克风、辅助功能、输入监控三个列表里，把旧的 `语音输入` 用「−」删掉，再重新添加新的。新包第一次打开也要再右键 →「打开」一次。
+- **Intel 芯片的 Mac**：Releases 里没有现成的包，用下面的「从源码运行」。
 
 ## 开机自启
 
-“系统设置 → 通用 → 登录项与扩展 → 登录项”，点“+”添加 `语音输入.app`；或在访达中右键应用选择“打开时登录”。
+「系统设置 → 通用 → 登录项与扩展 → 登录项」，点「+」添加 `语音输入.app`。
+
+## 文件都在哪
+
+- Groq key：`~/Library/Application Support/voice_typer/config.json`（权限 600，只在本机）。也可以改用环境变量 `GROQ_API_KEY` 提供。
+- 历史记录：`~/Library/Application Support/voice_typer/history.db`
+- 运行日志：`~/Library/Logs/voice_typer/run.log`，只记耗时和错误类型，不记识别文字和 key。
+
+## 从源码运行 / 自己打包
+
+- 不打包直接跑：在本目录运行 `bash run_from_source.sh`（需要本机 Python 3.10+）。这时麦克风等权限要给「终端」或你用的 Python，Dock 上会显示 Python 图标。
+- 自己打包：在本目录运行 `bash build_mac.sh`，产物在 `dist/语音输入.app`。
+- 要改热键，编辑 `voice_typer_mac.py` 顶部的 `TAP_KEY`、`TAP_MAX_HOLD`、`HISTORY_HOTKEY` 常量。Ctrl + Space 在 Mac 上默认用于切换输入法，所以没有沿用 Windows 版的热键。
 
 ## 已知限制
 
-- 没有托盘菜单，退出只能走历史窗口的“退出程序”。
-- 未签名、未公证，首次打开需要手动放行；每次更新包都要重新放行。
-- 只在 Apple Silicon（GitHub Actions 的 macos-latest 机器）上打包测试，Intel Mac 未验证。
+- 没有菜单栏图标，退出只能走历史窗口的「退出程序」。
+- 未签名、未公证，首次打开和每次更新都要手动放行一次。
+- 只在 Apple Silicon（GitHub Actions 的 macos-latest 机器）上打包，作者没有在真机上逐项测过；Intel Mac 未验证。
 - 输入监控权限对某些输入法或全屏应用可能失效，需要在系统设置里重新勾选。
