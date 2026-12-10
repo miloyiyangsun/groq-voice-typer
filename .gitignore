@@ -6,3 +6,4 @@ config.json
 build/
 dist/
 *.before_*
+.venv/

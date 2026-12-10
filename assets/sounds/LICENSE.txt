@@ -1,8 +1,11 @@
 提示音来源与许可
 ================
 
-文件：start.wav（原始文件名 Sharp.wav）
-来源：https://github.com/akx/Notifications
-许可：CC BY 3.0 或 CC0 1.0（双许可，可任选其一使用）
+文件：start.wav
+来源：本仓库自己生成，脚本为同目录的 make_start_sound.py（柔和、短促的上行"嘀嗒"两音，峰值 0.45，不削顶）。
+许可：随本仓库代码一起分发，无第三方素材。
 
-该音效由 akx/Notifications 项目提供，按其仓库声明的双重许可分发。
+重新生成：在仓库根目录运行 python assets/sounds/make_start_sound.py
+
+（早期版本用的是 akx/Notifications 的 Sharp.wav，CC BY 3.0 / CC0 1.0 双许可；
+ 该文件本身峰值削顶，播放有破音，已替换。）

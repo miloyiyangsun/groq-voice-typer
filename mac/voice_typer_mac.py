@@ -50,6 +50,95 @@ import tkinter as tk
 from groq import Groq
 from pynput import keyboard
 
+# pynput 的监听线程启动时会在后台线程查询输入法（TSMGetInputSourceProperty），
+# 新版 macOS 要求必须在主线程调用，否则直接 trace trap 崩溃。
+# 这里趁还在主线程先查好键盘布局，让 pynput 之后一律复用这份结果。
+_PYNPUT_PATCH_ERROR = ""
+try:
+    import contextlib
+    import pynput._util.darwin as _pynput_util
+    import pynput.keyboard._darwin as _pynput_kb
+    with _pynput_util.keycode_context() as _ctx:
+        _KEYCODE_CTX = _ctx
+
+    @contextlib.contextmanager
+    def _cached_keycode_context():
+        yield _KEYCODE_CTX
+
+    _pynput_util.keycode_context = _cached_keycode_context   # get_unicode_to_keycode_map 用
+    _pynput_kb.keycode_context = _cached_keycode_context     # Listener._run 用
+    # 不监听"系统定义事件"（媒体键用的 NSSystemDefined）：按大写锁定切中英文时，
+    # pynput 会在监听线程里把它转成 NSEvent，触发同样的主线程断言崩溃。我们用不到媒体键。
+    import Quartz as _Quartz
+    _pynput_kb.Listener._EVENTS = (
+        _Quartz.CGEventMaskBit(_Quartz.kCGEventKeyDown)
+        | _Quartz.CGEventMaskBit(_Quartz.kCGEventKeyUp)
+        | _Quartz.CGEventMaskBit(_Quartz.kCGEventFlagsChanged))
+    # pyobjc 的函数是懒加载，两个监听线程同时首次取用会撞车（KeyError），主线程先取好
+    import HIServices
+    import Quartz
+    HIServices.AXIsProcessTrusted
+    for _name in ("CGEventTapCreate", "CGEventMaskBit", "CFMachPortCreateRunLoopSource",
+                  "CFRunLoopGetCurrent", "CFRunLoopAddSource", "CGEventTapEnable",
+                  "CFRunLoopRunInMode", "CFRunLoopStop", "CGEventGetIntegerValueField",
+                  "CGEventGetFlags", "CGEventKeyboardGetUnicodeString"):
+        getattr(Quartz, _name, None)
+except Exception as _e:
+    _PYNPUT_PATCH_ERROR = type(_e).__name__
+
+# ---------------- 焦点管理（参考 Handy：提示框不激活，粘贴前确认目标 App） ----------------
+try:
+    from AppKit import NSApplication, NSWorkspace, NSApplicationActivationPolicyAccessory
+except Exception:                      # pyobjc 随 pynput 一起装；万一没有就退回旧行为
+    NSApplication = None
+_ACTIVATE_IGNORING_OTHERS = 2          # NSApplicationActivateIgnoringOtherApps
+_MY_PID = os.getpid()
+_target_app = None                     # 开始录音时用户正在用的 App
+
+
+def frontmost_app():
+    """当前在最前面、接收键盘的 App。"""
+    if NSApplication is None:
+        return None
+    try:
+        return NSWorkspace.sharedWorkspace().frontmostApplication()
+    except Exception:
+        return None
+
+
+def _is_me(app):
+    return app is not None and app.processIdentifier() == _MY_PID
+
+
+def remember_target_app():
+    """按下热键时记住用户正在用的 App（不是我们自己）。"""
+    global _target_app
+    app = frontmost_app()
+    _target_app = None if (app is None or _is_me(app)) else app
+
+
+def give_focus_back(app, timeout=0.5):
+    """焦点被我们自己抢走时，还给 app；用户主动切到别的 App 就不打扰。"""
+    if app is None or not _is_me(frontmost_app()):
+        return
+    try:
+        try:
+            NSApplication.sharedApplication().yieldActivationToApplication_(app)  # macOS 14+
+        except Exception:
+            pass
+        app.activateWithOptions_(_ACTIVATE_IGNORING_OTHERS)
+    except Exception as e:
+        log("refocus_error %s" % type(e).__name__)
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        front = frontmost_app()
+        if front is not None and front.processIdentifier() == app.processIdentifier():
+            time.sleep(0.05)               # 等对方窗口真正接上键盘
+            return
+        time.sleep(0.02)
+    log("refocus_timeout")
+
 APP_DIR = os.path.expanduser("~/Library/Application Support/voice_typer")
 LOG_DIR = os.path.expanduser("~/Library/Logs/voice_typer")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
@@ -234,10 +323,7 @@ def _find_sound_path():
 SOUND_PATH = _find_sound_path()
 _RAW = None          # 原始 wav，float32 (frames, channels)
 _RAW_SR = 0
-_OUT = None          # 常驻输出流
-_SOUND = None        # 重采样后待播的样本
-_SOUND_POS = 0
-_SOUND_LOCK = threading.Lock()
+_SOUND_CACHE = {}    # {(采样率, 声道数): 重采样后的样本}，换输出设备时重新算
 _SOUND_METHOD = "afplay"
 
 
@@ -279,48 +365,6 @@ def _prepare_sound(out_sr, out_ch):
     return np.ascontiguousarray((arr * 0.9).astype(np.float32))
 
 
-def _out_cb(outdata, frames, time_info, status):
-    global _SOUND_POS
-    outdata[:] = 0.0
-    try:
-        with _SOUND_LOCK:
-            sound, pos = _SOUND, _SOUND_POS
-        if sound is None or pos >= len(sound):
-            return
-        n = min(frames, len(sound) - pos)
-        outdata[:n] = sound[pos:pos + n]
-        with _SOUND_LOCK:
-            _SOUND_POS = pos + n
-    except Exception:
-        pass
-
-
-def _open_output():
-    """默认输出设备 + 低延迟常驻流；打不开就交给 afplay。"""
-    global _OUT, _SOUND, _SOUND_METHOD
-    if _RAW is None:
-        _SOUND_METHOD = "afplay"
-        return False
-    try:
-        dev = sd.query_devices(kind="output")
-        out_sr = int(dev.get("default_samplerate") or 48000)
-        out_ch = max(1, min(int(dev.get("max_output_channels") or 2), 8))
-        sound = _prepare_sound(out_sr, out_ch)
-        stream = sd.OutputStream(samplerate=out_sr, channels=out_ch, dtype="float32",
-                                 latency="low", callback=_out_cb)
-        stream.start()
-        _OUT, _SOUND = stream, sound
-        _SOUND_METHOD = "sounddevice"
-        log("sound_output_open device=%s sr=%d ch=%d latency=%.3f"
-            % (str(dev.get("name", ""))[:40], out_sr, out_ch,
-               float(getattr(stream, "latency", 0.0) or 0.0)))
-        return True
-    except Exception as e:
-        log("sound_output_open_error %s" % type(e).__name__)
-        _SOUND_METHOD = "afplay"
-        return False
-
-
 def _afplay():
     try:
         subprocess.Popen(["afplay", SOUND_PATH],
@@ -330,26 +374,25 @@ def _afplay():
 
 
 def play_start_sound():
-    """开麦前调用：常驻流混音播放；流失效时重开一次，再退回 afplay。"""
-    global _SOUND_POS, _OUT, _SOUND_METHOD
+    """参考 Handy：每次新开一条输出流（系统默认缓冲）播放，放完自动关闭；失败退回 afplay。
+
+    以前是启动时就开一条常驻的 8ms 低延迟输出流，软件启动后的第一下提示音会沙哑。
+    """
+    global _SOUND_METHOD
     t0 = time.perf_counter()
     method = "afplay"
     try:
-        if _OUT is not None and not getattr(_OUT, "active", False):
-            log("sound_output_restart")
-            try:
-                _OUT.stop()
-                _OUT.close()
-            except Exception:
-                pass
-            _OUT = None
-            _open_output()
-        if _OUT is not None and getattr(_OUT, "active", False) and _SOUND is not None:
-            with _SOUND_LOCK:
-                _SOUND_POS = 0
-            method = "sounddevice"
-        else:
-            _afplay()
+        dev = sd.query_devices(kind="output")        # 每次查一次，跟随当前默认输出设备
+        out_sr = int(dev.get("default_samplerate") or 48000)
+        out_ch = max(1, min(int(dev.get("max_output_channels") or 2), 2))
+        key = (out_sr, out_ch)
+        if key not in _SOUND_CACHE:
+            _SOUND_CACHE[key] = _prepare_sound(out_sr, out_ch)
+        data = _SOUND_CACHE[key]
+        if data is None:
+            raise RuntimeError("sound not loaded")
+        sd.play(data, samplerate=out_sr)             # 新开一条默认缓冲的流，不阻塞
+        method = "sounddevice"
     except Exception as e:
         log("sound_error %s" % type(e).__name__)
         _afplay()
@@ -410,8 +453,15 @@ events = queue.Queue()
 # ---------------- 底部胶囊提示框：透明窗口自绘，不抢焦点 ----------------
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
+_launch_app = frontmost_app()          # 启动前用户在用的 App，启动完把焦点还回去
 root = ctk.CTk()
 root.withdraw()
+if NSApplication is not None:
+    try:   # 配件模式：不进 Dock、不抢"当前 App"的位置（Handy 同款）
+        NSApplication.sharedApplication().setActivationPolicy_(
+            NSApplicationActivationPolicyAccessory)
+    except Exception as e:
+        log("activation_policy_error %s" % type(e).__name__)
 
 LW, LH = 280, 72              # 逻辑点；Mac 的 Tk 已处理 Retina，不再乘屏幕倍率
 W, H = LW, LH
@@ -481,7 +531,32 @@ last_duration_s = 0.0
 ui_token = 0
 fade_token = 0
 hide_token = 0
-overlay.withdraw()
+
+# 拿到提示框底层的 NSWindow：之后只用 orderFrontRegardless 显示（不激活 App、不抢键盘），
+# 不再走 Tk 的 deiconify（Mac 上它会把整个 App 激活，导致输入框失焦）
+_OVERLAY_TITLE = "voice_typer_overlay"
+overlay.title(_OVERLAY_TITLE)
+_ns_overlay = None
+if NSApplication is not None:
+    try:
+        overlay.update_idletasks()
+        overlay.update()
+        for _w in NSApplication.sharedApplication().windows():
+            if _w.title() == _OVERLAY_TITLE:
+                _ns_overlay = _w
+                break
+        if _ns_overlay is not None:
+            _ns_overlay.setIgnoresMouseEvents_(True)       # 鼠标点击穿透
+            # 所有桌面可见 | 不随调度中心移动 | 全屏 App 上也能显示
+            _ns_overlay.setCollectionBehavior_((1 << 0) | (1 << 4) | (1 << 8))
+            _ns_overlay.orderOut_(None)
+        else:
+            log("overlay_nswindow_not_found")
+    except Exception as e:
+        log("overlay_nswindow_error %s" % type(e).__name__)
+        _ns_overlay = None
+if _ns_overlay is None:
+    overlay.withdraw()
 
 
 def _fade(target, steps=8, delay=0.019):
@@ -511,7 +586,10 @@ def show_overlay():
     hide_token += 1                   # 作废上一种状态遗留的定时淡出
     if not overlay_visible:
         overlay_visible = True
-        overlay.deiconify()
+        if _ns_overlay is not None:
+            _ns_overlay.orderFrontRegardless()   # 显示但不激活，键盘留在输入框
+        else:
+            overlay.deiconify()
         _fade(1.0)
         if not ani_running:
             ani_running = True
@@ -534,7 +612,10 @@ def hide_overlay(delay_ms=0, fast=False):
         def finish():
             if token == hide_token:
                 try:
-                    overlay.withdraw()
+                    if _ns_overlay is not None:
+                        _ns_overlay.orderOut_(None)
+                    else:
+                        overlay.withdraw()
                 except Exception:
                     pass
 
@@ -629,6 +710,7 @@ def busy_hint():
 def audio_cb(indata, frames, time_info, status):
     """录音回调：只在 recording=True 时收集音频，并更新音量用于波形动画。"""
     global level
+    mic_ready.set()                  # 麦克风真的送来声音了：可以放提示音
     if recording:
         data = indata.tobytes()
         chunks.append(data)
@@ -639,6 +721,7 @@ def audio_cb(indata, frames, time_info, status):
 # 声卡开关很慢，放到单独线程；主线程只更新提示框和播提示音
 mic_cmds = queue.Queue()
 mic_done = threading.Event()
+mic_ready = threading.Event()        # 开麦后第一批声音到达时置位
 
 
 def mic_worker():
@@ -648,6 +731,7 @@ def mic_worker():
         if cmd[0] == "quit":
             return
         if cmd[0] == "start":
+            mic_ready.clear()
             t0 = time.perf_counter()
             try:
                 stream = sd.InputStream(samplerate=16000, channels=1,
@@ -661,10 +745,15 @@ def mic_worker():
                     mode = "default"
                 except Exception as e:
                     log("mic_open_error %s" % type(e).__name__)
+                    play_start_sound()     # 开麦失败也给个提示音
                     continue
             actual_sr = int(stream.samplerate)
             log("mic_open mode=%s sr=%d ms=%d" % (
                 mode, actual_sr, int((time.perf_counter() - t0) * 1000)))
+            # 参考 Handy：等麦克风第一批真实声音到了再放提示音（最多等 0.5 秒）
+            got = mic_ready.wait(0.5)
+            log("mic_ready=%s ms=%d" % (got, int((time.perf_counter() - t0) * 1000)))
+            play_start_sound()
         elif cmd[0] == "stop":
             t0 = time.perf_counter()
             try:
@@ -905,6 +994,8 @@ def transcribe_and_paste():
             except Exception:
                 pass
             pyperclip.copy(text)
+            give_focus_back(_target_app)  # 焦点万一被抢，先还给开始录音时的 App
+            time.sleep(0.06)              # 剪贴板生效再按 Cmd+V（Handy 默认 60ms）
             _send_cmd_v()
             log("paste ms=%d" % int((time.perf_counter() - t2) * 1000))
             timer = threading.Timer(0.5, _restore_clipboard, args=(old,))
@@ -990,8 +1081,8 @@ def toggle():
         return
     if not recording:
         log("hotkey start")
-        play_start_sound()          # 必须在打开麦克风之前
-        chunks.clear()
+        remember_target_app()       # 记住文字要粘贴到哪个 App
+        chunks.clear()              # 提示音改由 mic_worker 在麦克风就绪后播放（Handy 同款顺序）
         level = 0.0
         level_smooth = 0.0
         recording = True
@@ -1025,6 +1116,7 @@ def _is_tap_key(key):
 
 
 def _on_tap_press(key):
+    global _tap_candidate           # 缺了它，一按键就 UnboundLocalError，监听线程直接挂掉
     if _is_tap_key(key):
         if _tap_candidate is None:
             _tap_candidate = [time.monotonic(), True]
@@ -1058,6 +1150,7 @@ def poll_events():
             set_state("error", ev[1])
         elif ev == 1:
             toggle()
+    update_menu_icon()
     root.after(20, poll_events)
 
 
@@ -1099,6 +1192,7 @@ class HistoryWindow:
 
     def close(self):
         self.win.withdraw()
+        give_focus_back(_history_prev_app, timeout=0.2)   # 关掉历史，回到原来的 App
 
     def show(self):
         self.win.deiconify()
@@ -1151,6 +1245,7 @@ class HistoryWindow:
 
 
 _history_window = None
+_history_prev_app = None       # 打开历史前用户在用的 App
 
 
 def quit_app():
@@ -1169,12 +1264,6 @@ def quit_app():
                 listener.stop()
             except Exception:
                 pass
-    try:
-        if _OUT is not None:
-            _OUT.stop()
-            _OUT.close()
-    except Exception:
-        pass
     root.after(0, root.quit)
 
 
@@ -1184,11 +1273,116 @@ def open_history():
 
 
 def _open_history_main():
-    global _history_window
+    global _history_window, _history_prev_app
+    front = frontmost_app()
+    if front is not None and not _is_me(front):
+        _history_prev_app = front
     if _history_window is None:
         _history_window = HistoryWindow()
     else:
         _history_window.show()
+
+
+def request_permissions():
+    """没权限时请系统弹窗，并把本 App 自动加进「辅助功能」「输入监控」列表，用户只需打开开关。"""
+    try:
+        import HIServices
+        import Quartz
+        if not HIServices.AXIsProcessTrusted():
+            HIServices.AXIsProcessTrustedWithOptions(
+                {HIServices.kAXTrustedCheckOptionPrompt: True})
+            log("permission_prompt accessibility")
+        if (hasattr(Quartz, "CGPreflightListenEventAccess")
+                and not Quartz.CGPreflightListenEventAccess()):
+            Quartz.CGRequestListenEventAccess()
+            log("permission_prompt input_monitoring")
+    except Exception as e:
+        log("permission_prompt_error %s" % type(e).__name__)
+
+
+# ---------------- 菜单栏图标（NSStatusItem，和 Tk 共用主线程的事件循环） ----------------
+_status_item = None
+_menu_target = None
+_menu_icon_name = ""
+
+
+def _menu_symbol(name):
+    from AppKit import NSImage
+    img = NSImage.imageWithSystemSymbolName_accessibilityDescription_(name, "语音输入")
+    if img is not None:
+        img.setTemplate_(True)           # 跟随菜单栏深浅色
+    return img
+
+
+def setup_menu_bar():
+    """菜单栏小话筒：开始/结束录音、查看历史、退出。"""
+    global _status_item, _menu_target
+    if NSApplication is None:
+        return
+    try:
+        from AppKit import NSStatusBar, NSMenu, NSMenuItem, NSVariableStatusItemLength
+        from Foundation import NSObject
+
+        class VoiceTyperMenuTarget(NSObject):
+            def toggleRecord_(self, sender):
+                events.put(1)
+
+            def openHistory_(self, sender):
+                events.put("history")
+
+            def quitApp_(self, sender):
+                quit_app()
+
+        _menu_target = VoiceTyperMenuTarget.alloc().init()
+        _status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(
+            NSVariableStatusItemLength)
+        menu = NSMenu.alloc().init()
+        for title, action in (("开始 / 结束录音（轻按右 Option）", "toggleRecord:"),
+                              ("查看历史（⌃⌥H）", "openHistory:"),
+                              (None, None),
+                              ("退出语音输入", "quitApp:")):
+            if title is None:
+                menu.addItem_(NSMenuItem.separatorItem())
+                continue
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
+            item.setTarget_(_menu_target)
+            menu.addItem_(item)
+        _status_item.setMenu_(menu)
+        _status_item.setVisible_(True)
+        update_menu_icon()
+
+        def _log_status_frame():          # 排查用：记录图标在屏幕上的位置
+            try:
+                w = _status_item.button().window()
+                f = w.frame() if w is not None else None
+                log("menu_bar frame=%s visible=%s" % (
+                    None if f is None else (int(f.origin.x), int(f.origin.y),
+                                            int(f.size.width), int(f.size.height)),
+                    bool(_status_item.isVisible())))
+            except Exception as e:
+                log("menu_bar_frame_error %s" % type(e).__name__)
+        root.after(1500, _log_status_frame)
+    except Exception as e:
+        log("menu_bar_error %s" % type(e).__name__)
+        _status_item = None
+
+
+def update_menu_icon():
+    """录音时实心话筒，识别中省略号，平时空心话筒。主线程调用。"""
+    global _menu_icon_name
+    if _status_item is None:
+        return
+    name = "mic.fill" if recording else ("ellipsis.circle" if busy else "mic")
+    if name == _menu_icon_name:
+        return
+    _menu_icon_name = name
+    img = _menu_symbol(name)
+    button = _status_item.button()
+    if img is not None:
+        button.setImage_(img)
+        button.setTitle_("")
+    else:
+        button.setTitle_("🎤")
 
 
 def run_preview():
@@ -1244,13 +1438,18 @@ elif PREVIEW:
     run_preview()
     root.mainloop()
 else:
+    if _PYNPUT_PATCH_ERROR:
+        log("pynput_patch_error %s" % _PYNPUT_PATCH_ERROR)
+    request_permissions()
     _load_start_sound()
-    _open_output()
     threading.Thread(target=mic_worker, daemon=True).start()
     tap_listener = keyboard.Listener(on_press=_on_tap_press, on_release=_on_tap_release)
     threading.Thread(target=tap_listener.run, daemon=True).start()
     hotkey_listener = keyboard.GlobalHotKeys({HISTORY_HOTKEY: lambda: events.put("history")})
     threading.Thread(target=hotkey_listener.run, daemon=True).start()
     init_db()
+    setup_menu_bar()
     poll_events()
+    if not _is_me(_launch_app):     # 启动时如果抢了焦点，还给原来的 App
+        root.after(300, lambda: give_focus_back(_launch_app))
     root.mainloop()
