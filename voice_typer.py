@@ -7,6 +7,7 @@
 运行:    python voice_typer.py
 """
 import os
+import re
 import math
 import time
 import wave
@@ -38,7 +39,7 @@ import pyperclip
 import tkinter as tk
 import customtkinter as ctk
 from groq import Groq
-from pynput import keyboard, mouse
+from pynput import keyboard
 
 # ---------------- 配置 ----------------
 # ---------------- 配置 ----------------
@@ -116,6 +117,7 @@ MODEL = "whisper-large-v3"
 PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
 TAP_KEY = "ctrl_l"          # 单独轻按左 Ctrl：开始/结束录音
 TAP_MAX_HOLD = 0.4          # 按下到松开不超过 0.4 秒、中间没按别的键才算轻按
+MIN_RECORD_S = 0.5          # 比这还短的录音当成误触：不上传、不粘贴
 HISTORY_HOTKEY = "<ctrl>+<alt>+h"   # 直接打开历史窗口
 HISTORY_DAYS = 15           # 历史保留天数
 # --------------------------------------
@@ -927,6 +929,19 @@ def _restore_clipboard(old):
         pass
 
 
+# Whisper 对静音或极短录音的常见幻觉：整段只有这些时当成没听清
+_HALLUCINATIONS_SHORT = {"thankyou", "thanks", "thankyouverymuch", "thankyousomuch",
+                         "thanksforwatching", "thankyouforwatching", "bye", "you"}
+_HALLUCINATIONS_ANY = {"字幕由amaraorg社区提供", "请不吝点赞订阅转发打赏支持明镜与点点栏目"}
+
+
+def _is_hallucination(text, duration_s):
+    key = re.sub(r"[\W_]+", "", text.lower())
+    if key in _HALLUCINATIONS_ANY:
+        return True
+    return duration_s < 4.0 and key in _HALLUCINATIONS_SHORT
+
+
 def transcribe_and_paste():
     """后台线程：上传 -> 识别 -> 粘贴；只记耗时和字节数，不记文字。"""
     global busy
@@ -947,6 +962,9 @@ def transcribe_and_paste():
         )
         log("whisper ms=%d" % int((time.perf_counter() - t0) * 1000))
         text = (resp.text or "").strip()
+        if text and _is_hallucination(text, last_duration_s):
+            log("hallucination dropped")
+            text = ""
         t2 = time.perf_counter()          # 从拿到文字开始计粘贴耗时
         if not text:                      # 只有空结果才算没听清
             outcome = "empty"
@@ -1065,7 +1083,9 @@ def toggle():
         mic_done.clear()
         mic_cmds.put(("stop", mic_done))
         set_state("recognizing")
-        if not chunks:
+        if not chunks or last_duration_s < MIN_RECORD_S:
+            if chunks:
+                log("too_short skipped")
             events.put("empty")
             return
         busy = True
@@ -1074,6 +1094,31 @@ def toggle():
 
 # ---------------- 热键：左 Ctrl 轻按 ----------------
 _tap_candidate = None       # [按下时间, 期间没按过别的键]
+
+
+_GetAsyncKeyState = ctypes.windll.user32.GetAsyncKeyState
+_TAP_WATCH_VKS = tuple(vk for vk in range(1, 0xFF) if vk not in (0x11, 0xA2))   # 除了 Ctrl 本身的所有键和鼠标键
+
+
+def _other_input_seen(first=False):
+    """直接问系统：除 Ctrl 外有没有键或鼠标键按着、或上次查过之后按过。first=True 只清掉旧的“按过”记号。"""
+    for vk in _TAP_WATCH_VKS:
+        s = _GetAsyncKeyState(vk)
+        if s & 0x8000 or (not first and s & 1):
+            return True
+    return False
+
+
+def _tap_watch(cand):
+    """左 Ctrl 按住期间一直查：键盘钩子偶尔漏掉的 Ctrl+A、Ctrl+点击也认得出来，不当成轻按。"""
+    end = time.monotonic() + TAP_MAX_HOLD + 0.1
+    first = True
+    while _tap_candidate is cand and time.monotonic() < end:
+        if _other_input_seen(first):
+            cand[1] = False
+            return
+        first = False
+        time.sleep(0.005)
 
 
 def _is_tap_key(key):
@@ -1085,6 +1130,7 @@ def _on_tap_press(key):
     if _is_tap_key(key):
         if _tap_candidate is None:     # 按住时的自动重复不重新计时
             _tap_candidate = [time.monotonic(), True]
+            threading.Thread(target=_tap_watch, args=(_tap_candidate,), daemon=True).start()
         return
     if _tap_candidate is not None:     # Ctrl 和别的键一起按（比如 Ctrl+C）不算
         _tap_candidate[1] = False
@@ -1095,15 +1141,9 @@ def _on_tap_release(key):
     if _is_tap_key(key) and _tap_candidate is not None:
         t0, valid = _tap_candidate
         _tap_candidate = None
-        if valid and (time.monotonic() - t0) <= TAP_MAX_HOLD:
+        if valid and (time.monotonic() - t0) <= TAP_MAX_HOLD and not _other_input_seen():
             events.put(1)
     elif _tap_candidate is not None:
-        _tap_candidate[1] = False
-
-
-def _on_tap_mouse(*args):
-    """Ctrl+鼠标点击 / Ctrl+滚轮（多选、缩放）时不算轻按。"""
-    if _tap_candidate is not None:
         _tap_candidate[1] = False
 
 
@@ -1312,8 +1352,6 @@ else:
     threading.Thread(target=mic_worker, daemon=True).start()
     tap_listener = keyboard.Listener(on_press=_on_tap_press, on_release=_on_tap_release)
     threading.Thread(target=tap_listener.run, daemon=True).start()
-    mouse_listener = mouse.Listener(on_click=_on_tap_mouse, on_scroll=_on_tap_mouse)
-    threading.Thread(target=mouse_listener.run, daemon=True).start()
     listener = keyboard.GlobalHotKeys({
         HISTORY_HOTKEY: lambda: events.put("history"),
     })
