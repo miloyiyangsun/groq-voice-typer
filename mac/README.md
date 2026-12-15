@@ -1,51 +1,91 @@
 # 语音输入（macOS / Apple Silicon）
 
-单独轻按一下右 Option 开始录音，再轻按一下结束；Groq Whisper 识别后自动粘贴到当前输入框。识别、补标点、转全角、15 天本地历史、底部胶囊提示条和提示音，都和 Windows 版完全一样，只是热键不同。
+这里说明两件事：现有的 Groq 安装包怎么用，以及为 Mac 准备两款本地模型资源。当前 Mac 应用只支持 Groq 云端识别，没有四选一菜单；Windows 源码的四选一功能不等于 Mac 应用已经支持本地识别。
 
-## 三分钟上手
+## 已有 Groq 安装包
 
-1. **申请 Groq API key**：打开 <https://console.groq.com/keys>，注册登录后点 **Create API Key**，复制 `gsk_` 开头的 key。
-2. **下载**：到 [Releases 最新版](https://github.com/miloyiyangsun/groq-voice-typer/releases/latest) 下载 `voice-typer-mac-arm64.zip`，双击解压，把 `语音输入.app` 拖进「应用程序」文件夹。
-3. **第一次打开**：程序没有签名，直接双击会被 macOS 拦下。在访达的「应用程序」里**右键** `语音输入.app` →「打开」，弹窗里再点一次「打开」。（也可以在终端执行 `xattr -dr com.apple.quarantine /Applications/语音输入.app`，之后就能正常双击。）
-4. **粘贴 key**：弹出的小框里粘贴刚才的 key，点「保存并启动」。只需要做一次。
-5. **给三个权限**：打开「系统设置 → 隐私与安全性」，在下面三项里分别添加并打开 `语音输入`：
-   - **麦克风**：没有它录不到声音。
-   - **辅助功能**：没有它没法发送 Cmd + V，文字粘贴不进去。
-   - **输入监控**：没有它听不到右 Option，按了没反应。
+现有安装包使用 Groq 云端 `whisper-large-v3`，历史记录、补标点、录音提示条和录音键都已包含在应用内。
 
-   通常第一次用到相应功能时 macOS 会自己弹窗询问，点允许即可；没弹窗就在系统设置里点「+」手动添加。**给完权限后退出程序再打开一次。**
-6. **开始用**：鼠标点进任意输入框，**单独轻按一下右 Option**（按下后 0.4 秒内松开，中间不要按别的键），听到提示音、屏幕底部出现提示条后开始说话；说完再轻按一下右 Option，文字会自动粘贴进去，提示条随即消失。
-7. **看历史 / 退出**：点菜单栏的小话筒图标，可以开始/结束录音、查看历史、退出；也可以按 **Control + Option + H** 直接打开历史窗口，搜索、复制、删除最近 15 天的记录。
+1. 在 <https://console.groq.com/keys> 申请 API key。
+2. 从 [最新版 Releases](https://github.com/miloyiyangsun/groq-voice-typer/releases/latest) 下载 `voice-typer-mac-arm64.zip`，解压后把 `语音输入.app` 拖进「应用程序」。
+3. 应用未签名。在访达里右键 `语音输入.app` →「打开」，确认弹窗里再点「打开」。
+4. 首次打开的弹框中粘贴 Groq key，点「保存并启动」。key 只保存在本机配置文件里。
+5. 在「系统设置 → 隐私与安全性」给 `语音输入` 开启麦克风、辅助功能和输入监控权限，然后退出应用并重新打开。
+6. 鼠标点进任意输入框，单独轻按一下右 Option 开始说话，再轻按一下结束。文字会自动粘贴；提示条不会抢输入焦点。
+7. 按 Control + Option + H 打开历史窗口，可搜索、复制、删除最近 15 天的记录；也可从菜单栏话筒退出。
 
-程序运行时不显示 Dock 图标，只在菜单栏放一个小话筒：空心是待命，实心是录音中，省略号是识别中。录音提示条不会抢走输入框的焦点。
+菜单栏话筒显示状态：空心待命、实心录音、省略号识别中。应用不显示 Dock 图标。
 
-## 常见问题
+### 常见问题
 
-- **按右 Option 没反应**：检查「输入监控」里 `语音输入` 是否打开；改完要退出重开。按住不放、或者和别的键一起按，都不会触发。
-- **提示条出来了，但字没有粘贴进去**：检查「辅助功能」里 `语音输入` 是否打开。识别出的文字也存在历史里，按 Control + Option + H 可以复制出来。
-- **录不到声音，总是提示没听清**：检查「麦克风」权限，以及「系统设置 → 声音 → 输入」选的是不是你正在用的麦克风。
-- **更新到新版本后突然失灵**：macOS 会把新包当成另一个程序。在麦克风、辅助功能、输入监控三个列表里，把旧的 `语音输入` 用「−」删掉，再重新添加新的。新包第一次打开也要再右键 →「打开」一次。
-- **Intel 芯片的 Mac**：Releases 里没有现成的包，用下面的「从源码运行」。
+- 按右 Option 没反应：确认「输入监控」里已允许 `语音输入`，改完要重新打开应用。按住不放、或和其他键一起按都不会触发。
+- 提示条出现但文字没粘贴：确认「辅助功能」已允许 `语音输入`。识别结果也保存在历史里，可以复制出来。
+- 总是提示没听清：确认「麦克风」权限，以及「系统设置 → 声音 → 输入」选的是正在使用的麦克风。
+- 更新后突然失灵：macOS 会把新包当成另一个程序。在三个权限列表里移除旧的 `语音输入`，重新添加，并再次右键打开新包。
+- Intel Mac 没有现成安装包，可以使用下面的源码运行方式。
 
-## 开机自启
+## 本地模型资源准备
 
-用下面的 `install_app.sh` 安装时会自动设置（`~/Library/LaunchAgents/local.voicetyper.plist`）。也可以手动：「系统设置 → 通用 → 登录项与扩展 → 登录项」，点「+」添加 `语音输入.app`。
+新版 Windows 源码使用的两款本地模型如下。Mac 侧按同型号准备文件；Apple Silicon 通过 Metal/MPS 使用 GPU，不需要 CUDA。
+
+| 模型 | Windows 源码用法 | Mac 侧对应文件 |
+|---|---|---|
+| 完整版 Whisper Large V3（非 Turbo） | `Systran/faster-whisper-large-v3`，CTranslate2 + CUDA | `ggml-large-v3.bin`，来自 `ggerganov/whisper.cpp` |
+| Qwen3-ASR-0.6B（Q8_0） | `Qwen3-ASR-0.6B-Q8_0.gguf`，本机 GPU 推理 | 同名 GGUF，来自 `handy-computer/Qwen3-ASR-0.6B-gguf` |
+
+把两份模型直接下载到用户目录下的同一个位置：
+
+```bash
+mkdir -p "$HOME/VoiceTyperModels"
+cd "$HOME/VoiceTyperModels"
+
+curl -fL -o ggml-large-v3.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin
+
+curl -fL -o Qwen3-ASR-0.6B-Q8_0.gguf \
+  https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf
+```
+
+这只需要写入 `$HOME/VoiceTyperModels`，不必改动全局 pip 环境。当前 Mac 应用不会自动读取这些文件；本地识别的引擎适配和效果验证是另一项工作。Windows 侧的引擎、模型目录和部署步骤见 [WINDOWS_LOCAL.md](../WINDOWS_LOCAL.md)。
+
+模型与推理引擎参考：[whisper.cpp 模型仓库](https://huggingface.co/ggerganov/whisper.cpp) · [whisper.cpp 引擎](https://github.com/ggml-org/whisper.cpp) · [Qwen3-ASR-0.6B GGUF](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) · [Qwen3-ASR-0.6B 原版权重](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) · [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)。版本区别见根 [README.md](../README.md)。
 
 ## 文件都在哪
 
-- Groq key：`~/Library/Application Support/voice_typer/config.json`（权限 600，只在本机）。也可以改用环境变量 `GROQ_API_KEY` 提供。
-- 历史记录：`~/Library/Application Support/voice_typer/history.db`
-- 运行日志：`~/Library/Logs/voice_typer/run.log`，只记耗时和错误类型，不记识别文字和 key。
+- Groq key：`~/Library/Application Support/voice_typer/config.json`。也可通过环境变量 `GROQ_API_KEY` 提供。
+- 历史记录：`~/Library/Application Support/voice_typer/history.db`。
+- 运行日志：`~/Library/Logs/voice_typer/run.log`，只记耗时和错误类型。
+- 本地模型：下载命令中的 `$HOME/VoiceTyperModels`。
+- Windows 源码的模型选择文件 `asr_provider.txt` 属于 Windows 侧，当前 Mac 应用不使用。
 
 ## 从源码运行 / 自己打包
 
-- 不打包直接跑：在本目录运行 `bash run_from_source.sh`（需要本机 Python 3.10+）。这时麦克风等权限要给「终端」或你用的 Python，Dock 上会显示 Python 图标。
-- 自己打包：在本目录运行 `bash build_mac.sh`，产物在 `dist/语音输入.app`。
-- 一键打包并安装：在仓库根目录运行 `bash mac/install_app.sh`，会打包、装进「应用程序」、加图标并设置开机自启；改了代码后再运行一次即可更新。卸载用 `bash mac/install_app.sh --uninstall`。
-- 要改热键，编辑 `voice_typer_mac.py` 顶部的 `TAP_KEY`、`TAP_MAX_HOLD`、`HISTORY_HOTKEY` 常量。Windows 版用的是单独轻按左 Ctrl，Mac 版用右 Option。
+现有 Groq 版 Mac 源码需要 Python 3.10+。在 `mac/` 目录直接运行或打包：
+
+```bash
+bash run_from_source.sh
+bash build_mac.sh
+```
+
+从源码运行时，麦克风等权限要给终端或所用的 Python，Dock 上会显示 Python 图标。自己打包的产物在 `dist/语音输入.app`。
+
+在仓库根目录可以一键打包并安装，安装时会设置开机自启：
+
+```bash
+bash mac/install_app.sh
+```
+
+卸载用这条命令：
+
+```bash
+bash mac/install_app.sh --uninstall
+```
+
+热键常量在 `mac/voice_typer_mac.py` 顶部：`TAP_KEY`、`TAP_MAX_HOLD`、`HISTORY_HOTKEY`。Windows 源码的四选一入口见根 [README.md](../README.md)，它不属于当前 Mac 源码。
 
 ## 已知限制
 
-- 未签名、未公证，首次打开和每次更新都要手动放行一次。
-- 只在 Apple Silicon（GitHub Actions 的 macos-latest 机器）上打包，作者没有在真机上逐项测过；Intel Mac 未验证。
+- 未签名、未公证，首次打开和每次更新都需要手动放行。
+- Release 只覆盖 Apple Silicon；Intel Mac 走源码方式，效果尚未验证。
 - 输入监控权限对某些输入法或全屏应用可能失效，需要在系统设置里重新勾选。
+- 当前 Mac 应用没有本地识别或四选一菜单；上面下载的文件是供 Mac 侧适配和验证的模型资源。

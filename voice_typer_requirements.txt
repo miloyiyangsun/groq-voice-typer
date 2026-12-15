@@ -3,7 +3,7 @@ sounddevice
 pyautogui
 pyperclip
 customtkinter
-groq
+requests
 pynput
 pystray
 pillow

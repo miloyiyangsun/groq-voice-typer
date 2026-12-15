@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
-"""单独轻按左 Ctrl 开始/结束录音 -> Groq Whisper -> 文字直接粘贴到当前输入框。
+"""单独轻按左 Ctrl 开始/结束录音 -> 所选识别模型 -> 文字直接粘贴到当前输入框。
 
+可选模型：Cloudflare · Whisper Turbo / Groq · Whisper V3 /
+本地 · Qwen3-ASR GPU / 本地 · Whisper Large V3 GPU 量化。
+选本地时识别在本机 GPU 常驻推理进程中完成；选云端时音频上传到对应平台。
 每次识别的文字会存进本地 SQLite，保留 15 天，可点托盘图标查看/复制。
 
 运行前:  pip install -r voice_typer_requirements.txt
@@ -17,7 +20,7 @@ import queue
 import sys
 import sqlite3
 import datetime
-import difflib
+import atexit
 import json
 import traceback
 from ctypes import wintypes
@@ -38,12 +41,13 @@ pyautogui.PAUSE = 0          # 去掉默认 0.1 秒停顿，粘贴不走 pyautog
 import pyperclip
 import tkinter as tk
 import customtkinter as ctk
-from groq import Groq
 from pynput import keyboard
+from qwen_local_engine import LOCAL_PROVIDERS, LocalEngineError, shared_engine
+from voice_cloud import transcribe as cloud_transcribe, cloud_ready
 
 # ---------------- 配置 ----------------
-# ---------------- 配置 ----------------
 SELF_TEST = "--self-test" in sys.argv
+SELF_TEST_LOCAL = "--self-test-local" in sys.argv
 TEST_FILE = ""
 if "--test-file" in sys.argv:
     _i = sys.argv.index("--test-file")
@@ -51,7 +55,7 @@ if "--test-file" in sys.argv:
 
 
 def config_dir():
-    """配置文件目录：Windows 用 APPDATA，macOS 用 Application Support，其他用 ~/.voice_typer。"""
+    """日志/历史目录：Windows 用 APPDATA，macOS 用 Application Support，其他用 ~/.voice_typer。"""
     if sys.platform == "win32":
         return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "voice_typer")
     if sys.platform == "darwin":
@@ -59,62 +63,193 @@ def config_dir():
     return os.path.expanduser("~/.voice_typer")
 
 
-def _saved_api_key():
+# ---------------- Groq 首次密钥设置：环境变量 -> 本机 config.json -> 输入框 ----------------
+# 沿用旧版首次运行输入方式；不把 key 传给日志/界面提示/网络以外的任何组件。
+def _save_groq_key(key):
+    """只保存 key 到本机 config.json，保留已有字段；原子替换，不写日志。"""
+    directory = config_dir()
+    path = os.path.join(directory, "config.json")
+    data = {}
     try:
-        with open(os.path.join(config_dir(), "config.json"), "r", encoding="utf-8") as f:
-            key = json.load(f).get("api_key", "")
-        return key.strip() if isinstance(key, str) else ""
-    except Exception:
-        return ""
-
-
-def _ask_api_key():
-    """没有环境变量也没有配置文件时，弹一个小输入框让用户粘贴 key。"""
-    dialog = ctk.CTk()
-    dialog.title("Groq API Key")
-    dialog.geometry("460x160")
-    dialog.resizable(False, False)
-    dialog.attributes("-topmost", True)
-    ctk.CTkLabel(dialog, text="请粘贴 Groq API key（只保存在本机配置文件）").pack(
-        padx=16, pady=(16, 8), anchor="w")
-    entry = ctk.CTkEntry(dialog, width=420, show="*")
-    entry.pack(padx=16, pady=(0, 12))
-    result = {"key": ""}
-
-    def confirm():
-        result["key"] = entry.get().strip()
-        dialog.destroy()
-
-    ctk.CTkButton(dialog, text="保存并启动", command=confirm).pack(pady=(0, 12))
-    entry.focus()
-    dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
-    dialog.mainloop()
-    key = result["key"]
-    if key:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        pass
+    data["api_key"] = key
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
         try:
-            cfg = config_dir()
-            os.makedirs(cfg, exist_ok=True)
-            with open(os.path.join(cfg, "config.json"), "w", encoding="utf-8") as f:
-                json.dump({"api_key": key}, f)
+            os.remove(tmp)
         except OSError:
             pass
-    return key
+        return False
 
 
-def get_api_key(allow_prompt=True):
-    """环境变量 -> 本机 config.json -> 用户粘贴；取消则退出。"""
-    key = (os.environ.get("GROQ_API_KEY") or "").strip()
-    if key:
-        return key
-    key = _saved_api_key()
-    if key:
-        return key
-    return _ask_api_key() if allow_prompt else ""
+def ensure_groq_key():
+    """选中 Groq 且无凭据时弹本机输入框；取消/留空不改配置，不回退其他模型。"""
+    if PREVIEW or SELF_TEST or SELF_TEST_LOCAL or TEST_FILE:
+        return False
+    try:
+        if cloud_ready("groq"):
+            return True
+    except Exception:
+        return False
+
+    result = [False]
+    dialog = ctk.CTkToplevel(root)
+    dialog.title("首次运行：填写 Groq API key")
+    dialog.resizable(False, False)
+    # 主窗在托盘模式下已 withdraw；隐藏父窗的 transient 会让对话框不显示或 grab 失效。
+    try:
+        if root.winfo_viewable():
+            dialog.transient(root)
+    except Exception:
+        pass
+    dialog.withdraw()   # 先构造，映射完成后再显示并抢焦点
+
+    frame = ctk.CTkFrame(dialog, corner_radius=12)
+    frame.grid(row=0, column=0, padx=18, pady=18, sticky="nsew")
+    frame.columnconfigure(1, weight=1)
+    ctk.CTkLabel(
+        frame, text="请粘贴 Groq API key（只保存在本机配置文件）",
+        justify="left",
+    ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(4, 10))
+    entry = ctk.CTkEntry(frame, show="*", width=320)
+    entry.grid(row=1, column=0, columnspan=2, sticky="ew")
+    entry.focus_set()
+
+    def confirm():
+        value = entry.get().strip()
+        if value:
+            result[0] = _save_groq_key(value)
+        dialog.destroy()
+
+    def cancel():
+        dialog.destroy()
+
+    ctk.CTkButton(
+        frame, text="保存", command=confirm, width=100,
+    ).grid(row=2, column=0, padx=(0, 6), pady=(14, 2))
+    ctk.CTkButton(
+        frame, text="取消", command=cancel, width=100, fg_color="transparent",
+    ).grid(row=2, column=1, padx=(6, 0), pady=(14, 2))
+    entry.bind("<Return>", lambda _event: confirm())
+    dialog.bind("<Escape>", lambda _event: cancel())
+    dialog.protocol("WM_DELETE_WINDOW", cancel)
+    def activate():
+        """等窗口真正映射后再置顶、聚焦、grab，避免抢不到模态焦点。"""
+        try:
+            if not dialog.winfo_exists():
+                return
+            dialog.attributes("-topmost", True)
+            dialog.deiconify()
+            dialog.update_idletasks()
+            dialog.lift()
+            dialog.focus_force()
+            entry.focus_force()
+            dialog.grab_set()
+        except Exception:
+            pass
+
+    dialog.after(50, activate)
+    try:
+        dialog.wait_window()
+    except Exception:
+        pass
+    return result[0]
 
 
-API_KEY = "" if PREVIEW else get_api_key(allow_prompt=not (SELF_TEST or TEST_FILE))
-MODEL = "whisper-large-v3"
-PUNCT_MODEL = "qwen/qwen3.8-27b"   # 给识别结果补标点
+# ---------------- 识别模型选择（独立文件，不碰任何现有配置） ----------------
+# 四项：两个云端 + 两个本地 GPU；默认仍是 cloudflare，配置文件内容格式不变。
+PROVIDER_ORDER = ("cloudflare", "groq", "local", "whisper")
+PROVIDER_LABELS = {
+    "cloudflare": "Cloudflare · Turbo",
+    "groq": "Groq · V3",
+    "local": "本地 · Qwen3 GPU",
+    "whisper": "本地 · Whisper GPU",
+}
+PROVIDER_HINTS = {
+    "cloudflare": "上传至 Cloudflare · Whisper Turbo",
+    "groq": "上传至 Groq · Whisper V3",
+    "local": "本地 GPU · Qwen3-ASR · 音频不离开本机",
+    "whisper": "本地 GPU · Whisper Large V3 量化 · 音频不离开本机",
+}
+PROVIDER_SHORT = {
+    "cloudflare": "Cloudflare", "groq": "Groq",
+    "local": "本地 Qwen3", "whisper": "本地 Whisper",
+}
+PROVIDER_COLORS = {
+    "cloudflare": "#e8873a", "groq": "#7c6cff",
+    "local": "#2f9e63", "whisper": "#1f9aa8",
+}
+PROVIDER_HOVER = {
+    "cloudflare": "#cf7330", "groq": "#6a58e8",
+    "local": "#278653", "whisper": "#187f8b",
+}
+DEFAULT_PROVIDER = "cloudflare"
+
+
+def provider_path():
+    return os.path.join(config_dir(), "asr_provider.txt")
+
+
+def read_provider():
+    """只读纯英文 ID；文件缺失/损坏一律回默认值，不写任何其他配置。"""
+    try:
+        with open(provider_path(), "r", encoding="utf-8-sig") as f:
+            value = f.read().strip()
+        if value in PROVIDER_ORDER:
+            return value
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_PROVIDER
+
+
+def write_provider(pid):
+    """同目录临时文件 + os.replace 原子写；UTF-8 无 BOM，内容只有英文 ID。"""
+    if pid not in PROVIDER_ORDER:
+        return False
+    path = provider_path()
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(pid)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+# 自测模式只查代码与合成样例：不读取真实配置，不创建/预热任何本地引擎。
+asr_provider = DEFAULT_PROVIDER
+active_provider = asr_provider      # 录音开始时捕获，处理全程不变
+_provider_notice = [""]
+_hint_token = 0
+# ---------------------------------------------------------------
+
+ENGINE = None
+if not (SELF_TEST or SELF_TEST_LOCAL):
+    # 正常模式（含 --test-file）读取 provider；只有普通启动才提前预热。
+    asr_provider = read_provider()
+    active_provider = asr_provider
+    ENGINE = shared_engine()
+    atexit.register(ENGINE.close)
+    if not TEST_FILE and asr_provider in LOCAL_PROVIDERS:
+        ENGINE.set_active(asr_provider)
+
 TAP_KEY = "ctrl_l"          # 单独轻按左 Ctrl：开始/结束录音
 TAP_MAX_HOLD = 0.4          # 按下到松开不超过 0.4 秒、中间没按别的键才算轻按
 MIN_RECORD_S = 0.5          # 比这还短的录音当成误触：不上传、不粘贴
@@ -124,20 +259,25 @@ HISTORY_DAYS = 15           # 历史保留天数
 
 # 只允许一个实例，重复双击不会开两个热键监听；预览模式跳过
 import ctypes
-if not (PREVIEW or SELF_TEST or TEST_FILE):
+if not (PREVIEW or SELF_TEST or SELF_TEST_LOCAL or TEST_FILE):
     _MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\VoiceTyperSingleInstance")
     if ctypes.windll.kernel32.GetLastError() == 183:
         sys.exit(0)
 
-client = None if (PREVIEW or SELF_TEST) else Groq(api_key=API_KEY, timeout=30, max_retries=1)
-try:
-    sr = int(sd.query_devices(kind="input")["default_samplerate"])
-except Exception:
-    sr = 16000
+sr = 16000
+if not (SELF_TEST or SELF_TEST_LOCAL or TEST_FILE):
+    try:
+        sr = int(sd.query_devices(kind="input")["default_samplerate"])
+    except Exception:
+        sr = 16000
 
-APP_DIR = config_dir()
-os.makedirs(APP_DIR, exist_ok=True)
-RUN_LOG = os.path.join(APP_DIR, "run.log")
+if SELF_TEST or SELF_TEST_LOCAL:
+    APP_DIR = ""
+    RUN_LOG = ""
+else:
+    APP_DIR = config_dir()
+    os.makedirs(APP_DIR, exist_ok=True)
+    RUN_LOG = os.path.join(APP_DIR, "run.log")
 _LOG_LOCK = threading.Lock()
 
 
@@ -164,15 +304,186 @@ def log(msg):
         pass
 
 
-if SELF_TEST:
-    """只验证 key 和 Groq 连通性：不建界面、不开麦克风、不注册热键。"""
+_PUNCT_MARKS = "，。！？；：、,.!?;:"
+_SELF_TEST_PUNCT = "，。！？、；："   # voice_punct 允许新增的标点
+_PUNCT_FUNCS = None
+
+
+def _punct_funcs():
+    """延迟导入本地补标点模块，缺模块也不影响识别主链。"""
+    global _PUNCT_FUNCS
+    if _PUNCT_FUNCS is None:
+        from voice_punct import punctuate
+        from voice_punct_client import suggest
+        _PUNCT_FUNCS = (punctuate, suggest)
+    return _PUNCT_FUNCS
+
+
+def _punct_count(text):
+    return sum(text.count(mark) for mark in _PUNCT_MARKS)
+
+
+def normalize_transcript(text):
+    """只调用本机补标点；任何异常或超时都回原文，日志只记耗时和新增标点数。"""
+    if not isinstance(text, str) or not text.strip():
+        return text
+    t0 = time.perf_counter()
     try:
-        _test_client = Groq(api_key=API_KEY, timeout=30, max_retries=1)
-        _test_client.models.list()
-        log("self_test ok")
-    except Exception as e:
-        log("self_test_error %s" % type(e).__name__)
-    sys.exit(0)
+        punctuate, suggest = _punct_funcs()
+        result = punctuate(text, suggest)
+        if not isinstance(result, str):
+            raise TypeError("punctuation result is not text")
+        added = max(0, _punct_count(result) - _punct_count(text))
+        log("punct ms=%d added=%d" % (int((time.perf_counter() - t0) * 1000), added))
+        return result
+    except Exception:
+        log("punct_error")
+        return text
+
+
+def transcribe_audio(pid, path):
+    """唯一识别入口：两款本地模型走各自的 GPU 常驻进程，云端只用对应 provider，绝不互相回退。"""
+    if pid in LOCAL_PROVIDERS:
+        return ENGINE.transcribe(path, pid)
+    if pid not in ("cloudflare", "groq"):
+        raise LocalEngineError("识别模型不可用", "bad_provider")
+    try:
+        ready = bool(cloud_ready(pid))
+    except Exception:
+        ready = False
+    if not ready:
+        raise LocalEngineError(
+            "缺少%s凭据，已保留所选模型（不回退）" % PROVIDER_SHORT[pid],
+            "missing_credentials")
+    return cloud_transcribe(pid, path)
+
+
+def run_test_file(path):
+    """--test-file：文件 -> 当前所选模型（与录音处理同一条链）-> 控制台；不写日志/历史/剪贴板。"""
+    if not os.path.isfile(path):
+        print("test-file: 文件不存在")
+        return 1
+    abs_path = os.path.abspath(path)
+    try:
+        size = os.path.getsize(abs_path)
+    except OSError:
+        size = 0
+    pid = asr_provider
+    print("test-file: provider=%s bytes=%d" % (pid, size))
+    t0 = time.perf_counter()
+    try:
+        raw = transcribe_audio(pid, abs_path)
+    except LocalEngineError as e:
+        print("test-file: error=%s" % e.category)
+        return 1
+    except Exception:
+        print("test-file: 识别异常")
+        return 1
+    print("asr ms=%d" % int((time.perf_counter() - t0) * 1000))
+    final = normalize_transcript(raw)
+    print("FINAL: %s" % final)
+    return 0
+
+
+def _punctuation_only_added(original, result):
+    """结果必须完整保留原文，新增字符只能是允许的中文标点。"""
+    if not isinstance(result, str):
+        return False
+    pos = 0
+    extra = []
+    for ch in result:
+        if pos < len(original) and ch == original[pos]:
+            pos += 1
+        else:
+            extra.append(ch)
+    return pos == len(original) and all(ch in _SELF_TEST_PUNCT for ch in extra)
+
+
+_SELF_TEST_SAMPLES = (
+    ("今天天气不错我们出去走走", "今天天气不错，我们出去走走。"),
+    ("明天下午三点开会请准时", "明天下午三点，开会请准时。"),
+    ("先开会，再吃饭", "先开会，再吃饭。"),
+)
+
+
+def run_offline_self_test():
+    """CI 自测：四项模型定义、模块导入、合成标点样例；无配置/密钥/音频/GPU。"""
+    expected_ids = ("cloudflare", "groq", "local", "whisper")
+    if (tuple(PROVIDER_ORDER) != expected_ids
+            or any(pid not in PROVIDER_LABELS or pid not in PROVIDER_HINTS
+                   or pid not in PROVIDER_SHORT or pid not in PROVIDER_COLORS
+                   or pid not in PROVIDER_HOVER for pid in expected_ids)
+            or DEFAULT_PROVIDER not in PROVIDER_ORDER
+            or set(LOCAL_PROVIDERS) - set(PROVIDER_ORDER)):
+        print("self-test: provider check failed")
+        return 1
+
+    try:
+        punctuate, suggest = _punct_funcs()
+    except Exception:
+        print("self-test: import check failed")
+        return 1
+    if not callable(punctuate) or not callable(suggest):
+        print("self-test: import check failed")
+        return 1
+    print("self-test: four providers and imports ok")
+
+    for original, expected in _SELF_TEST_SAMPLES:
+        try:
+            result = punctuate(original, lambda _text, _out=expected: _out)
+        except Exception:
+            print("self-test: punctuation case error")
+            return 1
+        if result != expected or not _punctuation_only_added(original, result):
+            print("self-test: punctuation-only check failed")
+            return 1
+
+    fallback_text = _SELF_TEST_SAMPLES[0][0]
+    def _raise_suggestion(_text):
+        raise RuntimeError("synthetic test error")
+
+    bad_suggestions = (
+        _raise_suggestion,
+        lambda _text: None,
+        lambda _text: "今天天气不错我们出去吃面。",
+    )
+    for bad in bad_suggestions:
+        try:
+            result = punctuate(fallback_text, bad)
+        except Exception:
+            print("self-test: fallback error")
+            return 1
+        if result != fallback_text:
+            print("self-test: fallback check failed")
+            return 1
+
+    print("self-test: punctuation-only and fallback checks ok")
+    print("self-test: OK (offline)")
+    return 0
+
+
+def run_local_engine_self_test():
+    """可选：显式检查两款本地引擎是否可启动；需要 GPU、模型与本机引擎文件。"""
+    engine = shared_engine()
+    all_ok = True
+    try:
+        for pid in LOCAL_PROVIDERS:
+            engine.set_active(pid)
+            ok, reason = engine.health_check(pid)
+            all_ok = all_ok and ok
+            print("self-test-local %s: %s" % (pid, reason))
+    finally:
+        engine.set_active(None)
+        engine.close()
+    return 0 if all_ok else 1
+
+
+if TEST_FILE:
+    sys.exit(run_test_file(TEST_FILE))
+if SELF_TEST_LOCAL:
+    sys.exit(run_local_engine_self_test())
+if SELF_TEST:
+    sys.exit(run_offline_self_test())
 
 
 # ---------------- 提示音：常驻静音输出流 + 内存波形 ----------------
@@ -411,12 +722,90 @@ chunks = []
 level = 0.0
 stream = None
 events = queue.Queue()
+_tray_icon = None
+
+
+def _refresh_provider_hint():
+    hw = globals().get("_history_window")
+    if hw is not None:
+        hw.refresh_hint()
+
+
+def _clear_provider_notice(token):
+    if token == _hint_token:
+        _provider_notice[0] = ""
+        _refresh_provider_hint()
+
+
+def _set_provider_notice(msg):
+    """模型栏的短暂提示；只显示固定提示语，不显示任何识别内容。"""
+    global _hint_token
+    _hint_token += 1
+    token = _hint_token
+    _provider_notice[0] = msg
+    _refresh_provider_hint()
+    if msg:
+        root.after(2800, lambda: _clear_provider_notice(token))
+
+
+def sync_provider_ui():
+    """模型栏与托盘勾选状态保持一致；只在主线程调用。"""
+    hw = globals().get("_history_window")
+    if hw is not None:
+        hw.sync_provider()
+    try:
+        if _tray_icon is not None:
+            _tray_icon.update_menu()
+    except Exception:
+        pass
+
+
+def set_provider(pid, source="ui"):
+    """切换模型：录音/处理中直接拒绝；凭据缺失只提示，设置原样保留。"""
+    global asr_provider
+    if pid not in PROVIDER_ORDER:
+        return False
+    if recording or busy:
+        log("provider_switch blocked=1 source=%s" % source)
+        _set_provider_notice("录音或识别中，暂不能切换模型")
+        return False
+    if not write_provider(pid):
+        log("provider_switch write_failed=1")
+        _set_provider_notice("模型设置保存失败，保持原设置")
+        return False
+    changed = int(pid != asr_provider)
+    asr_provider = pid
+    log("provider_switch ok=1 changed=%d" % changed)
+    if pid in LOCAL_PROVIDERS:
+        # 切到本地：先释放旧显存，再异步预热目标引擎；不碰云端凭据。
+        ENGINE.set_active(pid)
+        _set_provider_notice("已切换：" + PROVIDER_HINTS[pid])
+    else:
+        # 切到云端：释放本地引擎显存，不启动任何本地推理进程。
+        ENGINE.set_active(None)
+        if pid == "groq":
+            ensure_groq_key()
+        try:
+            ready = bool(cloud_ready(pid))
+        except Exception:
+            ready = False
+        if ready:
+            _set_provider_notice("已切换：" + PROVIDER_HINTS[pid])
+        else:
+            _set_provider_notice("缺少%s凭据，已保留所选模型（不回退）"
+                                 % PROVIDER_SHORT[pid])
+    sync_provider_ui()
+    return True
+
 
 # ---------------- 底部提示框：单个实例，DPI 感知，Windows 原生圆角 ----------------
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 root = ctk.CTk()
 root.withdraw()
+if asr_provider == "groq":
+    # 旧版首次运行输入框的等效方式：仅当前确实选中 Groq 时才提醒填 key。
+    root.after(200, ensure_groq_key)
 
 LW, LH = 280, 72                       # 逻辑尺寸，两端半圆的面包胶囊
 S = float(root.winfo_fpixels("1i")) / 96.0
@@ -810,93 +1199,6 @@ def animate():
     overlay.after(33, animate)
 
 
-# 允许插入的标点。原文字一个不动，只收模型新加的这些符号。
-_PUNCT_CHARS = set("，。！？；：、,.!?;:…—～（）()【】《》「」『』“”‘’")
-
-
-def _punctuation_only(original, model_out):
-    """对齐原文和模型输出：原文照搬，只取模型插入/替换里新增的标点，重复标点压成一个。"""
-    if not model_out:
-        return original
-    matcher = difflib.SequenceMatcher(None, original, model_out, autojunk=False)
-    out = []
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        # 原文字符全部保留，模型改掉的字词一律丢掉
-        if tag in ("equal", "replace", "delete"):
-            out.append(original[i1:i2])
-        # 模型新增的标点（包括把错别字连同标点一起替换的情况）收进来
-        if tag in ("replace", "insert"):
-            for ch in model_out[j1:j2]:
-                if ch in _PUNCT_CHARS:
-                    out.append(ch)
-    result = []
-    for ch in "".join(out):
-        if ch in _PUNCT_CHARS and result and result[-1] in _PUNCT_CHARS:
-            continue
-        result.append(ch)
-    return "".join(result)
-
-
-def _needs_punctuation(text):
-    """长句子里标点太少才补；短句不浪费一次 API。"""
-    if len(text) < 12:
-        return False
-    marks = sum(1 for ch in text if ch in _PUNCT_CHARS)
-    if marks < max(1, len(text) // 40):
-        return True
-    # 空白不算标点也不打断计数；出现连续 >=25 个非标点字符时也要补
-    run = 0
-    for ch in text:
-        if ch in _PUNCT_CHARS:
-            run = 0
-        elif ch.isspace():
-            continue
-        else:
-            run += 1
-            if run >= 25:
-                return True
-    return False
-
-
-def _to_fullwidth_punct(text):
-    """中文语境里的半角 , ? ! : ; ( ) 转全角；英文/数字之间和句号 . 不动。"""
-    table = {",": "，", "?": "？", "!": "！", ":": "：", ";": "；",
-             "(": "（", ")": "）"}
-
-    def is_cjk(ch):
-        return bool(ch) and "一" <= ch <= "鿿"
-
-    out = list(text)
-    for i, ch in enumerate(out):
-        if ch not in table:
-            continue
-        if is_cjk(text[i - 1] if i > 0 else "") or is_cjk(text[i + 1] if i + 1 < len(text) else ""):
-            out[i] = table[ch]
-    return "".join(out)
-
-
-def add_punctuation(text):
-    """只补标点。字词完全保持 Whisper 原文，模型顺手改的错别字也丢掉。"""
-    if not _needs_punctuation(text):
-        return text
-    try:
-        resp = client.with_options(timeout=6).chat.completions.create(
-            model=PUNCT_MODEL,
-            messages=[
-                {"role": "system", "content":
-                 "你是标点助手。只给文本补上合适的标点符号，不改写、不增删字词、不翻译、不解释，保持原语言。"},
-                {"role": "user", "content": text},
-            ],
-            temperature=0,
-            max_tokens=2048,
-        )
-        out = (resp.choices[0].message.content or "").strip().strip('"“”‘’「」『』`*\'')
-        return _punctuation_only(text, out)
-    except Exception as e:
-        log("punct_error %s" % type(e).__name__)
-        return text
-
-
 def save_wav():
     path = os.path.join(tempfile.gettempdir(), "voice_typer.wav")
     with wave.open(path, "wb") as wf:
@@ -905,10 +1207,6 @@ def save_wav():
         wf.setframerate(actual_sr)
         wf.writeframes(b"".join(chunks))
     return path
-
-
-def _error_reason(exc):
-    return "网络超时" if "timeout" in type(exc).__name__.lower() else "连接失败"
 
 
 def _send_ctrl_v():
@@ -929,53 +1227,22 @@ def _restore_clipboard(old):
         pass
 
 
-# Whisper 对静音或极短录音的常见幻觉：整段只有这些时当成没听清
-_HALLUCINATIONS_SHORT = {"thankyou", "thanks", "thankyouverymuch", "thankyousomuch",
-                         "thanksforwatching", "thankyouforwatching", "bye", "you"}
-_HALLUCINATIONS_ANY = {"字幕由amaraorg社区提供", "请不吝点赞订阅转发打赏支持明镜与点点栏目"}
-
-
-def _is_hallucination(text, duration_s):
-    key = re.sub(r"[\W_]+", "", text.lower())
-    if key in _HALLUCINATIONS_ANY:
-        return True
-    return duration_s < 4.0 and key in _HALLUCINATIONS_SHORT
-
-
-def transcribe_and_paste():
-    """后台线程：上传 -> 识别 -> 粘贴；只记耗时和字节数，不记文字。"""
+def transcribe_and_paste(pid):
+    """后台线程：按录音开始时锁定的模型识别 -> 粘贴；日志不记路径/文字。"""
     global busy
     mic_done.wait(3)          # 等声卡线程把最后几帧收完
     path = save_wav()
     outcome = None            # "empty" / "pasted" / ("error", reason)
-    reason = ""
+    reason = "本地识别失败"
     try:
-        with open(path, "rb") as f:
-            payload = f.read()
-        log("upload bytes=%d" % len(payload))
         t0 = time.perf_counter()
-        resp = client.audio.transcriptions.create(
-            file=("audio.wav", payload),
-            model=MODEL,
-            response_format="json",
-            temperature=0,
-        )
-        log("whisper ms=%d" % int((time.perf_counter() - t0) * 1000))
-        text = (resp.text or "").strip()
-        if text and _is_hallucination(text, last_duration_s):
-            log("hallucination dropped")
-            text = ""
+        raw = transcribe_audio(pid, path)
+        log("asr ms=%d" % int((time.perf_counter() - t0) * 1000))
+        text = normalize_transcript(raw)
         t2 = time.perf_counter()          # 从拿到文字开始计粘贴耗时
         if not text:                      # 只有空结果才算没听清
             outcome = "empty"
         else:
-            if _needs_punctuation(text):  # 兜底逻辑不变：长句标点太少才补
-                t1 = time.perf_counter()
-                text = add_punctuation(text)
-                log("punct ms=%d" % int((time.perf_counter() - t1) * 1000))
-            else:
-                log("punct=skipped")
-            text = _to_fullwidth_punct(text)
             insert_transcript(text)       # 先存历史，粘贴失败也不丢
             old = pyperclip.paste()
             pyperclip.copy(text)
@@ -987,14 +1254,17 @@ def transcribe_and_paste():
             busy = False                  # 发出 Ctrl+V 就放行下一次热键
             events.put("pasted")          # 主线程立刻收起提示框，不显示已输入
             outcome = "pasted"
-    except Exception as e:
-        reason = _error_reason(e)
-        log("transcribe_error %s" % type(e).__name__)
+    except LocalEngineError as e:
+        reason = e.reason
+        log("asr_error %s" % e.category)
+        outcome = ("error", reason)
+    except Exception:
+        log("asr_error unexpected")
         outcome = ("error", reason)
     finally:
         busy = False
         if outcome is None:
-            outcome = ("error", reason or "连接失败")
+            outcome = ("error", reason)
         if outcome != "pasted":
             events.put(outcome)
         try:
@@ -1003,63 +1273,24 @@ def transcribe_and_paste():
             pass
 
 
-def test_file_mode(path):
-    """--test-file：WAV -> Whisper -> qwen 补标点 -> 全角标点；只打印控制台，不粘贴、不碰剪贴板、不写历史。"""
-    if not os.path.isfile(path):
-        print("test-file: 文件不存在: %s" % path)
-        return 1
-    with open(path, "rb") as f:
-        payload = f.read()
-    print("test-file: %s bytes=%d" % (os.path.basename(path), len(payload)))
-    if client is None or not API_KEY:
-        print("test-file: 没有可用的 API key")
-        return 1
-    t0 = time.perf_counter()
-    try:
-        resp = client.audio.transcriptions.create(
-            file=("audio.wav", payload),
-            model=MODEL,
-            response_format="json",
-            temperature=0,
-        )
-    except Exception as e:
-        print("whisper_error %s" % type(e).__name__)
-        return 1
-    raw = (resp.text or "").strip()
-    print("whisper ms=%d" % int((time.perf_counter() - t0) * 1000))
-    print("WHISPER: %s" % raw)
-    if not raw:
-        print("RESULT: (empty)")
-        return 0
-    if _needs_punctuation(raw):
-        t1 = time.perf_counter()
-        punct = add_punctuation(raw)
-        print("punct ms=%d" % int((time.perf_counter() - t1) * 1000))
-    else:
-        punct = raw
-        print("punct=skipped")
-    print("PUNCT: %s" % punct)
-    final = _to_fullwidth_punct(punct)
-    print("FULLWIDTH: %s" % final)
-    print("FINAL: %s" % final)
-    return 0
-
-
 # 旧的 winsound-only 播放函数已由上面的常驻输出流版本取代。
 
-def _warmup():
-    """按下热键就预热 TLS：同一个 client 发一个轻量请求，松开前连好。"""
-    t0 = time.perf_counter()
+def _warmup(pid):
+    """两款本地模型都可在录音开始时补预热；云端不启动本地引擎、不发音频。"""
+    if pid not in LOCAL_PROVIDERS:
+        return
     try:
-        client.models.list()
-        log("warmup ms=%d" % int((time.perf_counter() - t0) * 1000))
-    except Exception as e:
-        log("warmup_error %s" % type(e).__name__)
+        ms = ENGINE.warmup(pid)
+        log("warmup %s ms=%d" % (pid, ms))
+    except LocalEngineError as e:
+        log("warmup_error %s" % e.category)
+    except Exception:
+        log("warmup_error unexpected")
 
 
 def toggle():
     """按一次开始录，再按一次结束并识别；主线程只做即时反馈。"""
-    global recording, busy, level, level_smooth, rec_start, last_duration_s
+    global recording, busy, level, level_smooth, rec_start, last_duration_s, active_provider
     if busy:
         log("hotkey busy")
         busy_hint()
@@ -1070,11 +1301,13 @@ def toggle():
         chunks.clear()
         level = 0.0
         level_smooth = 0.0
+        active_provider = asr_provider   # 本次录音锁定：中途切换不影响这段
         recording = True
         rec_start = time.monotonic()
         set_state("recording")
         mic_cmds.put(("start",))    # 声卡开关交给后台线程
-        threading.Thread(target=_warmup, daemon=True).start()
+        if active_provider in LOCAL_PROVIDERS:
+            threading.Thread(target=_warmup, args=(active_provider,), daemon=True).start()
     else:
         log("hotkey stop")
         recording = False
@@ -1089,7 +1322,8 @@ def toggle():
             events.put("empty")
             return
         busy = True
-        threading.Thread(target=transcribe_and_paste, daemon=True).start()
+        threading.Thread(target=transcribe_and_paste,
+                         args=(active_provider,), daemon=True).start()
 
 
 # ---------------- 热键：左 Ctrl 轻按 ----------------
@@ -1159,6 +1393,8 @@ def poll_events():
             set_state("unclear")
         elif isinstance(ev, tuple) and ev[0] == "error":
             set_state("error", ev[1])
+        elif isinstance(ev, tuple) and ev[0] == "provider":
+            set_provider(ev[1], source="tray")   # 托盘回调统一回主线程切换
         elif ev == 1:
             toggle()
     root.after(20, poll_events)
@@ -1169,8 +1405,36 @@ class HistoryWindow:
     def __init__(self):
         self.win = ctk.CTkToplevel(root)
         self.win.title("语音历史（最近 15 天）")
-        self.win.geometry("840x580")
+        self.win.geometry("840x620")
         self.selected = None
+
+        # 历史上方的四选一模型栏：当前项高亮，旁边说明本地/上传去向
+        model_bar = ctk.CTkFrame(self.win, corner_radius=14, border_width=1,
+                                 fg_color=("#252731", "#1b1d24"),
+                                 border_color=("#3b3e4b", "#2f323c"))
+        model_bar.pack(fill="x", padx=12, pady=(12, 4))
+        head = ctk.CTkFrame(model_bar, fg_color="transparent")
+        head.pack(fill="x", padx=14, pady=(10, 0))
+        ctk.CTkLabel(head, text="识别模型",
+                     font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
+        self.model_hint = ctk.CTkLabel(head, text="",
+                                       font=("Microsoft YaHei UI", 10),
+                                       text_color=("#a3adbd", "#8c96a6"))
+        self.model_hint.pack(side="right")
+
+        choices = ctk.CTkFrame(model_bar, fg_color="transparent")
+        choices.pack(fill="x", padx=10, pady=(8, 10))
+        self.model_buttons = {}
+        for pid in PROVIDER_ORDER:
+            # 四项并排：短标签 + 窄字号，避免中文换行/挤压；完整说明在上方提示栏。
+            btn = ctk.CTkButton(
+                choices, text=PROVIDER_LABELS[pid], width=180, height=38,
+                corner_radius=10, border_width=1,
+                font=("Microsoft YaHei UI", 11),
+                command=lambda p=pid: set_provider(p, source="ui"))
+            btn.pack(side="left", fill="x", expand=True, padx=3)
+            self.model_buttons[pid] = btn
+        self.sync_provider()
 
         top = ctk.CTkFrame(self.win)
         top.pack(fill="x", padx=12, pady=(12, 6))
@@ -1197,6 +1461,21 @@ class HistoryWindow:
                       command=self.delete_selected).pack(side="right", padx=4)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
+
+    def refresh_hint(self):
+        self.model_hint.configure(
+            text=_provider_notice[0] or PROVIDER_HINTS[asr_provider])
+
+    def sync_provider(self):
+        """按当前设置刷新高亮和提示；托盘切换时也会调到这里。"""
+        for pid, btn in self.model_buttons.items():
+            on = (pid == asr_provider)
+            btn.configure(
+                fg_color=PROVIDER_COLORS[pid] if on else ("gray78", "gray25"),
+                hover_color=PROVIDER_HOVER[pid] if on else ("gray68", "gray32"),
+                border_color=PROVIDER_COLORS[pid] if on else ("gray55", "gray38"),
+                text_color="#ffffff" if on else ("gray10", "#d6d9e0"))
+        self.refresh_hint()
 
     def close(self):
         self.win.withdraw()
@@ -1274,8 +1553,17 @@ def make_tray_image():
     return img
 
 
+def shutdown():
+    """退出时关闭本地常驻推理进程（atexit 还会兜底一次）。"""
+    try:
+        ENGINE.close()
+    except Exception:
+        pass
+
+
 def setup_tray():
-    """系统托盘：查看历史 / 退出。"""
+    """系统托盘：查看历史 / 识别模型（子菜单带勾选） / 退出。"""
+    global _tray_icon
     try:
         from pystray import Icon, Menu, MenuItem
     except Exception as e:
@@ -1286,12 +1574,29 @@ def setup_tray():
         open_history()
 
     def on_quit(icon_ref, item):
+        shutdown()
         icon_ref.stop()
         root.after(0, root.quit)
 
+    def choose(pid):
+        def on_choose(icon_ref, item):
+            events.put(("provider", pid))   # 托盘线程不碰 Tk，交回主线程切换
+        return on_choose
+
+    def checked(pid):
+        def state(item):
+            return asr_provider == pid
+        return state
+
+    model_menu = Menu(*[
+        MenuItem(PROVIDER_LABELS[pid], choose(pid), checked=checked(pid))
+        for pid in PROVIDER_ORDER
+    ])
     icon = Icon("voice_typer", make_tray_image(), "语音输入",
                 menu=Menu(MenuItem("查看历史", on_history),
+                          MenuItem("识别模型", model_menu),
                           MenuItem("退出", on_quit)))
+    _tray_icon = icon
     threading.Thread(target=icon.run, daemon=True).start()
     return icon
 
@@ -1304,7 +1609,7 @@ def run_preview():
                                "voice_typer_work", "preview")
     os.makedirs(preview_dir, exist_ok=True)
     states = [("recording", ""), ("recognizing", ""),
-              ("unclear", ""), ("error", "网络超时")]
+              ("unclear", ""), ("error", "本地引擎超时")]
     names = ["01_recording.png", "02_recognizing.png",
              "04_unclear.png", "05_error.png"]
     idx = [0]
@@ -1339,9 +1644,7 @@ def run_preview():
     root.after(250, step)
 
 
-if TEST_FILE:
-    sys.exit(test_file_mode(TEST_FILE))
-elif PREVIEW:
+if PREVIEW:
     log("preview start scale=%.3f screen=%dx%d" % (S, root.winfo_screenwidth(),
                                                    root.winfo_screenheight()))
     run_preview()
@@ -1358,5 +1661,6 @@ else:
     threading.Thread(target=listener.run, daemon=True).start()
     init_db()
     setup_tray()
+    root.protocol("WM_DELETE_WINDOW", shutdown)
     poll_events()
     root.mainloop()

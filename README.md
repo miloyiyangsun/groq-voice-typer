@@ -1,118 +1,97 @@
 # groq-voice-typer
 
-按一下热键说话，再按一下，Groq Whisper 识别出的中文就直接打进当前输入框。Windows 和 Mac 都有现成安装包，不用装 Python。
+轻按一下热键开始说话，再轻按一下，识别出的文字会直接打进当前输入框。
+
+先选版本：
+
+| 版本 | 识别方式 | 入口 |
+|---|---|---|
+| 已有 Release 安装包（Windows / Mac） | 仅 Groq 云端 `whisper-large-v3` | [下载最新版](https://github.com/miloyiyangsun/groq-voice-typer/releases/latest) |
+| 新版 Windows 源码（尚未发布 Release） | 四选一：两个云端模型 + 两个本地 GPU 模型 | 从源码运行，见下文 |
+| 当前 Mac 应用 | 仅 Groq 云端 | Mac 安装包；本地模型准备见 [mac/README.md](mac/README.md) |
+
+已有 Release 和源码不是同一个版本：安装包不能切换模型；Windows 源码的四选一也不在 Mac 应用里。
 
 ![录音中的胶囊提示条](assets/recording-indicator.png)
 
 ![正在识别的胶囊提示条](assets/recognizing-indicator.png)
 
-## 快速开始（不用装 Python）
+## 使用入口
 
-### 第 0 步：申请 Groq API key
+### 已有 Release：Groq 安装包
 
-打开 <https://console.groq.com/keys>，注册登录后点 **Create API Key**，复制 `gsk_` 开头的那串 key。第一次打开程序时要粘贴它。
+Windows 下载 `voice-typer-windows-x64.exe`，Mac 下载 `voice-typer-mac-arm64.zip`。两者都在[最新版 Releases](https://github.com/miloyiyangsun/groq-voice-typer/releases/latest)；程序未签名，首次打开按系统提示放行。
 
-### Windows 10 / 11
+首次启动会弹框填写 Groq API key，可在 <https://console.groq.com/keys> 申请。Windows 单独轻按左 Ctrl 开始/结束录音，Mac 单独轻按右 Option；两者都按 Ctrl/Control + Alt/Option + H 打开历史。Windows 也可右键托盘图标查看历史或退出；Mac 从菜单栏话筒查看历史或退出。历史只保存在本机，保留最近 15 天。
 
-1. 到 [Releases 最新版](https://github.com/miloyiyangsun/groq-voice-typer/releases/latest) 下载 `voice-typer-windows-x64.exe`，放在哪都行，也可以改名成 `语音输入.exe`。
-2. 双击运行。程序没有签名，SmartScreen 拦截时点「更多信息 → 仍要运行」。
-3. 第一次打开会弹一个小框，粘贴 Groq key，点「保存并启动」。之后不会再问。
-4. 右下角托盘出现一个绿色麦克风图标，说明已经在后台待命（可能藏在托盘的「^」里）。
-5. 鼠标点进任意输入框，**单独轻按一下左 Ctrl** 开始说话，说完再轻按一下。屏幕底部的提示条消失时，文字已经粘贴进去了。轻按是指按下后 0.4 秒内松开、中间没按别的键也没点鼠标，所以平时用 Ctrl + C、Ctrl + 鼠标点击、Ctrl + 滚轮都不会误触发。
-6. 按 **Ctrl + Alt + H**，或右键托盘图标选「查看历史」，打开历史记录。退出也在托盘图标的右键菜单里。
+Mac 还需在「系统设置 → 隐私与安全性」给应用开启麦克风、辅助功能和输入监控权限，改完重新打开应用。常见问题见 [mac/README.md](mac/README.md)。
 
-开机自动启动：按 Win + R，输入 `shell:startup` 回车，把 exe 的快捷方式放进打开的文件夹。
+### 新版 Windows 源码：四选一
 
-### Mac（Apple Silicon，M 系列芯片）
+按 Ctrl + Alt + H 打开历史窗口，或右键托盘图标 →「识别模型」切换。录音开始时锁定本次模型，缺凭据或缺本地资源时保留所选模型，不回退到其他服务。选择只写进本机 `asr_provider.txt`。
 
-1. 到 [Releases 最新版](https://github.com/miloyiyangsun/groq-voice-typer/releases/latest) 下载 `voice-typer-mac-arm64.zip`，解压后把 `语音输入.app` 拖进「应用程序」。
-2. 第一次打开要在访达里右键 `语音输入.app` →「打开」，弹窗里再点「打开」（程序没有签名）。
-3. 弹框里粘贴 Groq key，点「保存并启动」。
-4. 打开「系统设置 → 隐私与安全性」，给 `语音输入` 打开 **麦克风**、**辅助功能**、**输入监控** 三个权限，然后退出程序再打开一次。
-5. 鼠标点进任意输入框，**单独轻按一下右 Option** 开始说话，说完再轻按一下。文字会自动粘贴进去。
-6. 按 **Control + Option + H** 打开历史记录，历史窗口底部有「退出程序」。
-
-Mac 版的录音键是右 Option。更详细的说明和常见问题见 [mac/README.md](mac/README.md)。
-
-### 两个系统对照
-
-| | Windows | Mac |
+| 选项 | 处理方式 | 准备 |
 |---|---|---|
-| 开始 / 结束录音 | 单独轻按左 Ctrl | 单独轻按右 Option |
-| 打开历史 | Ctrl + Alt + H，或托盘图标右键 →「查看历史」 | Control + Option + H |
-| 退出 | 托盘图标右键 →「退出」 | 历史窗口底部「退出程序」 |
-| Groq key 保存在 | `%APPDATA%\voice_typer\config.json` | `~/Library/Application Support/voice_typer/config.json` |
-| 历史记录 | `%APPDATA%\voice_typer\history.db` | `~/Library/Application Support/voice_typer/history.db` |
-| 运行日志 | `%APPDATA%\voice_typer\run.log` | `~/Library/Logs/voice_typer/run.log` |
+| Cloudflare · Turbo | 上传到 Cloudflare Workers AI，使用 `@cf/openai/whisper-large-v3-turbo` | 按 [CLOUDFLARE.md](CLOUDFLARE.md) 配置账户 ID 和 API token |
+| Groq · V3 | 上传到 Groq，使用完整版 `whisper-large-v3` | 选中 Groq 且缺 key 时弹框填写；环境变量也可提供 |
+| 本地 · Qwen3 GPU | `Qwen3-ASR-0.6B` 的 `Q8_0` GGUF，本机 GPU 推理，优先 Vulkan，无需 CUDA | 引擎、模型和 GPU 驱动需自行准备 |
+| 本地 · Whisper GPU | 完整版 `whisper-large-v3`（非 Turbo），CTranslate2 + CUDA，`int8_float16` | 引擎、模型和 NVIDIA CUDA 环境需自行准备 |
 
-## 它怎么工作
+两类本地模型都要另行下载，本地标点引擎也要另行安装；仓库不分发这些资源。完整目录、部署和排障见 [WINDOWS_LOCAL.md](WINDOWS_LOCAL.md)。
 
-- 一段一段识别：按一次开始录，再按一次结束，整段录音一次性交给 Groq 的 `whisper-large-v3` 识别。识别时不带提示词，避免提示词混进结果或让模型漏字。
-- 如果整段标点太稀，或者有连续 25 个字没有任何标点，再用 Groq 上的 `qwen/qwen3.8-27b` 补一次标点。
-- **只加标点，不改字**：补完后逐字对齐 Whisper 原文，模型改的错别字、换的词、翻译全部丢弃，只保留新增的标点。
-- 中文旁边的半角标点（, ? ! : ; ( )）自动转成全角。
-- 不到 0.5 秒的录音当成误触，不上传也不粘贴；Whisper 对静音常编出来的「Thank you.」这类结果也会丢掉，不会粘进输入框。
-- 文字通过剪贴板粘贴，粘贴后把你原来剪贴板里的内容放回去。
-- 识别结果存在本机 SQLite，保留最近 **15 天**，历史窗口里可搜索、复制、删除。
-- 屏幕底部有一条圆角胶囊提示条：上面一行是状态，下面是实时音量波形；识别时显示流动的波纹；文字一上屏提示条就消失；没听清或失败时短暂提示后自动消失。提示条不抢输入焦点。
-- 开始录音时播一次短提示音，和提示条同时出现。
+## Mac 本地模型准备
 
-![历史记录窗口](assets/history-window.png)
+新版 Windows 的两款本地模型分别是：
 
-## API key 的三种给法
+- 完整版 **Whisper Large V3（非 Turbo）**：Windows 用 `Systran/faster-whisper-large-v3` 的 CTranslate2 转换版；Mac 侧对应 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 的 `ggml-large-v3.bin`。
+- **Qwen3-ASR-0.6B（Q8_0）**：Windows 用 `Qwen3-ASR-0.6B-Q8_0.gguf`；Mac 侧对应 [Qwen3-ASR-0.6B-gguf](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) 的同名文件，推理端参看 [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)。
 
-按优先级读取：
+Apple Silicon 可由 Metal/MPS 使用 GPU，不需要 CUDA。当前 Mac 应用还没有本地识别或四选一菜单，下载模型不会自动启用它们。下载命令和模型来源放在 [mac/README.md#本地模型资源准备](mac/README.md#本地模型资源准备)。
 
-1. 环境变量 `GROQ_API_KEY`（可在 PowerShell 里用 `$env:GROQ_API_KEY = "gsk_你的key"`，或用 `setx GROQ_API_KEY "gsk_你的key"` 永久设置）。
-2. 配置文件：Windows 在 `%APPDATA%\voice_typer\config.json`，macOS 在 `~/Library/Application Support/voice_typer/config.json`，其他系统在 `~/.voice_typer/config.json`，内容格式 `{"api_key": "你的 key"}`。
-3. 两者都没有时，程序启动会弹一个小输入框，粘贴 key 后自动保存进上面的配置文件；取消则退出。
+## 从源码运行
 
-仓库不含任何真实 key。`.env.example` 只是格式示例，不会自动加载。
-
-## 从源码运行 / 自己打包（Windows）
-
-需要 Python 3.10+。
+新版 Windows 源码需要 Python 3.10 x64。基础依赖：
 
 ```powershell
-pip install -r voice_typer_requirements.txt
-python voice_typer.py
+py -3.10 -m pip install -r voice_typer_requirements.txt
+py -3.10 voice_typer.py
 ```
 
-检查 key 和 Groq 连通性：
+离线基础检查（四个 provider 定义、模块导入和合成标点样例；不读配置、密钥或音频，不联网，也不检查 GPU）：
 
 ```powershell
-python voice_typer.py --self-test
+py -3.10 voice_typer.py --self-test
 ```
 
-它只读取 key、创建 client 并请求一次模型列表，结果写进 `%APPDATA%\voice_typer\run.log`（`self_test ok` 或 `self_test_error`），不显示界面、不开麦克风、不注册热键。
-
-用一段录音离线检查识别效果：
+可选的本地引擎检查，需要本机引擎文件、模型和可用 GPU：
 
 ```powershell
-python voice_typer.py --test-file 你的录音.wav
+py -3.10 voice_typer.py --self-test-local
 ```
 
-它会把 Whisper 原文、补标点和转全角后的结果打印在控制台，不粘贴、不碰剪贴板、不写历史。
-
-热键和模型常量在脚本顶部：`TAP_KEY` 是录音键（默认 `ctrl_l`，即左 Ctrl；想用右 Ctrl 改成 `ctrl_r`），`TAP_MAX_HOLD` 是轻按的最长时间，`HISTORY_HOTKEY` 是打开历史的组合键。
-
-自己打包：
+用 WAV 检查当前所选模型：
 
 ```powershell
-pip install pyinstaller
-pyinstaller voice_typer_windows.spec --noconfirm
+py -3.10 voice_typer.py --test-file synthetic.wav
 ```
 
-输出在 `dist/语音输入.exe`。spec 使用仓库内相对路径，提示音会一起打进包里；运行时 key 仍从上面三种方式读取，不会打进 exe。
+`--test-file` 不写历史、日志或剪贴板，但会走与实时识别相同的链路：选云端时该音频会上传到所选服务，只有选本地时音频才留在机器上。请只用合成音频做演示测试。
 
-Mac 从源码运行和自己打包见 [mac/README.md](mac/README.md)。推送 `v*` 标签时，GitHub Actions 会同时打出 Windows exe 和 Mac zip 并发布到 Releases。
+热键常量在 `voice_typer.py` 顶部：`TAP_KEY`、`TAP_MAX_HOLD`、`HISTORY_HOTKEY`。Windows 打包命令：
 
-## 隐私
+```powershell
+py -3.10 -m pip install pyinstaller
+py -3.10 -m PyInstaller voice_typer_windows.spec --noconfirm
+```
 
-- 音频只发给 Groq 做识别，不会在本地离线转写，也不会发给其他服务。
-- 识别文字只存本机 SQLite 历史，不上传；`run.log` 只记耗时和运行状态，不记识别文字和 API key。
-- 程序里没有硬编码 key；配置文件保存在本机用户目录，别把填好的 `config.json` 传上网。
+输出在 `dist/语音输入.exe`。Mac 从源码运行和打包见 [mac/README.md](mac/README.md)。
+
+## 识别与隐私
+
+- 已有 Release 把音频发给 Groq；新版 Windows 源码选中云端时，只发给该选项对应的服务。
+- 新版 Windows 源码的本地选项不上传音频，本地标点引擎只给文字补标点，不改字。
+- 识别文字只存本机 SQLite 历史；日志不记识别文字或 key。仓库不含任何真实凭据，`.env.example` 只是格式示例。
 
 ## 提示音来源与许可
 
-`assets/sounds/start.wav` 由本仓库的 `assets/sounds/make_start_sound.py` 生成（柔和、短促的上行"嘀嗒"，不削顶），没有第三方素材，详见 `assets/sounds/LICENSE.txt`。
+`assets/sounds/start.wav` 由本仓库的 `assets/sounds/make_start_sound.py` 生成，没有第三方素材，详见 `assets/sounds/LICENSE.txt`。
